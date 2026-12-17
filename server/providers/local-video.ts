@@ -1,6 +1,6 @@
 import { reserveH3 } from '../storage-maintenance.ts';
 import { runCommand as execFileAsync, spawnManaged as spawn, stopChild } from '../child-processes.ts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { bundledH3, bundledMediaEnv, hasBundledH3, verifyBundledH3 } from './h3-runtime.ts';
 import { verifiedWeights } from '../../scripts/local-h3/weights.mjs';
@@ -8,6 +8,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  auditH3PromptRedlines,
+  parseH3Directives,
+  type H3WorkflowCode,
+} from '../../shared/h3-2k.ts';
 import type {
   LocalH3DoctorReport,
   ModelDescriptor,
@@ -15,10 +20,22 @@ import type {
   ProviderTestResult,
 } from '../../shared/types.ts';
 import { buildProviderConnectionFailure, extractSafeEndpointTarget } from '../../shared/provider-errors.ts';
+import {
+  buildH3True2kWorkflow,
+  buildH3Wf09StillSuperHd2k,
+  type H3SaveVideoSchemaInfo,
+  type H3UnetFamily,
+} from './h3-2k-workflows.ts';
 
 
 export const DEFAULT_LOCAL_H3_URL = 'http://127.0.0.1:8188';
-export type LocalVideoEngine = 'freevideo' | 'comfyui' | 'sglang' | 'h3c';
+export type LocalVideoEngine = 'freevideo' | 'comfyui' | 'comfyui-h3-2k' | 'sglang' | 'h3c';
+
+const h3LastFamilyByBaseUrl = new Map<string, H3UnetFamily>();
+
+export function resetH3FamilyCache(): void {
+  h3LastFamilyByBaseUrl.clear();
+}
 
 export interface LocalMediaOutput {
   buffer: Buffer;
@@ -31,14 +48,17 @@ export interface LocalVideoGenerationOptions {
   apiKey?: string;
   notes?: string;
   model: string;
+  mode?: string;
   prompt: string;
   image?: string | Buffer;
   lastImage?: string | Buffer;
   referenceImages?: Array<string | Buffer>;
+  video?: string | Buffer;
   duration?: number;
   resolution?: string;
   aspectRatio?: string;
   seed?: number;
+  extraParams?: Record<string, unknown>;
   signal?: AbortSignal;
   onProgress?: (status: string) => void | Promise<void>;
 }
@@ -48,6 +68,7 @@ export interface LocalImageGenerationOptions {
   apiKey?: string;
   notes?: string;
   model: string;
+  mode?: string;
   prompt: string;
   negativePrompt?: string;
   aspectRatio?: string;
@@ -61,6 +82,12 @@ export interface LocalImageGenerationOptions {
 export interface LocalGenerationResult {
   outputs: LocalMediaOutput[];
   predictionId?: string;
+  meta?: {
+    workflowCode?: string;
+    frames?: number;
+    outWidth?: number;
+    outHeight?: number;
+  };
 }
 
 const DOCTOR_CACHE_TTL_MS = 15_000;
@@ -112,6 +139,14 @@ export function detectLocalVideoEngine(
 ): LocalVideoEngine {
   const notesMap = parseNotesMap(provider.notes);
   const explicit = notesMap.engine?.toLowerCase();
+  if (
+    explicit === 'comfyui-h3-2k' ||
+    explicit === 'h3-2k' ||
+    explicit === 'g4-h3-2k' ||
+    explicit === 'comfyui-g4-h3'
+  ) {
+    return 'comfyui-h3-2k';
+  }
   if (explicit === 'freevideo' || explicit === 'comfyui' || explicit === 'sglang' || explicit === 'h3c') {
     return explicit;
   }
@@ -129,6 +164,7 @@ export function detectLocalVideoEngine(
   }
 
   const lowerNotes = (provider.notes || '').toLowerCase();
+  if (lowerNotes.includes('comfyui-h3-2k') || lowerNotes.includes('g4-h3-2k')) return 'comfyui-h3-2k';
   if (lowerNotes.includes('h3.c') || lowerNotes.includes('h3cbin=')) return 'h3c';
   if (lowerNotes.includes('sglang')) return 'sglang';
   if (lowerNotes.includes('comfyui')) return 'comfyui';
@@ -137,23 +173,39 @@ export function detectLocalVideoEngine(
 
 export function listLocalVideoModels(provider: ProviderConfig): ModelDescriptor[] {
   const providerId = provider.id || 'local-minimax-h3';
+  const isTrue2k = detectLocalVideoEngine(provider) === 'comfyui-h3-2k';
   const curated: ModelDescriptor[] = [
     {
       id: 'local/minimax-h3-fl2va',
       name: 'MiniMax H3 Local (FL2VA)',
-      displayName: 'MiniMax H3 · Local Free (T2V / 首尾帧)',
+      displayName: isTrue2k
+        ? 'MiniMax H3 FL2VA · G4 True-2K (首尾帧 / 30s)'
+        : 'MiniMax H3 · Local Free (T2V / 首尾帧)',
       providerId,
       providerKind: 'local-video',
       modality: 'video',
       categories: ['TEXT-TO-VIDEO', 'IMAGE-TO-VIDEO', 'FIRST-LAST-FRAME', 'AUDIO-VIDEO', 'LOCAL'],
-      description:
-        'Locally hosted MiniMax H3 video+audio generation (Text-to-Video, Image-to-Video & First/Last Frame). $0 cloud cost.',
+      description: isTrue2k
+        ? 'Colab G4 ComfyUI MiniMax H3 FL2VA int8_convrot + FP32 2K SuperHD (1440×2560 @ 24fps, 100% native audio). $0 cloud cost.'
+        : 'Locally hosted MiniMax H3 video+audio generation (Text-to-Video, Image-to-Video & First/Last Frame). $0 cloud cost.',
       costTier: 'budget-10x',
       priceUsd: 0,
       priceUnit: 'second',
       priceLabel: 'Local · Free',
       supportedModes: ['text-to-video', 'image-to-video', 'first-last-frame'],
-      defaultParams: { duration: 5, resolution: '720p' },
+      defaultParams: isTrue2k ? { duration: 8, resolution: '2k' } : { duration: 5, resolution: '720p' },
+      ...(isTrue2k
+        ? {
+            capabilities: {
+              aspectRatios: ['9:16', '16:9', '1:1', '3:4', '4:3'],
+              defaultAspectRatio: '9:16',
+              resolutions: ['720p', '1080p', '2k'],
+              defaultResolution: '2k',
+              durations: [5, 8, 10, 12, 15, 30],
+              defaultDuration: 8,
+            },
+          }
+        : {}),
       aliases: ['local-h3', 'local/h3', 'minimax-h3-local'],
       supportsAudioOutput: true,
       supportsFirstLastFrame: true,
@@ -162,19 +214,38 @@ export function listLocalVideoModels(provider: ProviderConfig): ModelDescriptor[
     {
       id: 'local/minimax-h3-ref2va',
       name: 'MiniMax H3 Local (Ref2VA)',
-      displayName: 'MiniMax H3 Ref2VA · Local Free (多图参考)',
+      displayName: isTrue2k
+        ? 'MiniMax H3 Ref2VA · G4 True-2K (多图参考 / AddGuide / 续拍)'
+        : 'MiniMax H3 Ref2VA · Local Free (多图参考)',
       providerId,
       providerKind: 'local-video',
       modality: 'video',
       categories: ['REFERENCE-TO-VIDEO', 'CHARACTER-CONSISTENCY', 'AUDIO-VIDEO', 'LOCAL'],
-      description:
-        'Locally hosted MiniMax H3 reference-to-video model for multi-image character and scene consistency. $0 cloud cost.',
+      description: isTrue2k
+        ? 'Colab G4 ComfyUI MiniMax H3 Ref2VA int8_convrot (1-4 refs + AddGuide + Video Extend) + FP32 2K SuperHD + 100% native audio. $0 cloud cost.'
+        : 'Locally hosted MiniMax H3 reference-to-video model for multi-image character and scene consistency. $0 cloud cost.',
       costTier: 'budget-10x',
       priceUsd: 0,
       priceUnit: 'second',
       priceLabel: 'Local · Free',
-      supportedModes: ['reference-to-video', 'image-to-video'],
-      defaultParams: { duration: 5, resolution: '720p' },
+      supportedModes: isTrue2k
+        ? ['reference-to-video', 'image-to-video', 'video-extend']
+        : ['reference-to-video', 'image-to-video'],
+      defaultParams: isTrue2k ? { duration: 8, resolution: '2k' } : { duration: 5, resolution: '720p' },
+      ...(isTrue2k
+        ? {
+            capabilities: {
+              aspectRatios: ['9:16', '16:9', '1:1', '3:4', '4:3'],
+              defaultAspectRatio: '9:16',
+              resolutions: ['720p', '1080p', '2k'],
+              defaultResolution: '2k',
+              durations: [5, 8, 10, 12, 15],
+              defaultDuration: 8,
+              maxInputImages: 4,
+              supportsOmniReferenceExtend: true,
+            },
+          }
+        : {}),
       aliases: ['local-h3-ref', 'local/h3-ref2va'],
       supportsAudioOutput: true,
       supportsReferenceImages: true,
@@ -183,17 +254,33 @@ export function listLocalVideoModels(provider: ProviderConfig): ModelDescriptor[
     {
       id: 'local/minimax-h3-image',
       name: 'MiniMax H3 Local Image',
-      displayName: 'MiniMax H3 Image · Local Free',
+      displayName: isTrue2k
+        ? 'MiniMax H3 FP32 2K SuperHD · 静态超清 (9:16 / 3:4)'
+        : 'MiniMax H3 Image · Local Free',
       providerId,
       providerKind: 'local-video',
       modality: 'image',
-      categories: ['TEXT-TO-IMAGE', 'LOCAL'],
-      description: 'Locally hosted MiniMax H3 still image generation. $0 cloud cost.',
+      categories: isTrue2k ? ['TEXT-TO-IMAGE', 'UPSCALE', 'LOCAL'] : ['TEXT-TO-IMAGE', 'LOCAL'],
+      description: isTrue2k
+        ? 'Zero-VRAM-eviction FP32 4x neural super-resolution on Colab G4 (1440×2560 9:16 / 1080×1440 3:4). $0 cloud cost.'
+        : 'Locally hosted MiniMax H3 still image generation. $0 cloud cost.',
       costTier: 'budget-10x',
       priceUsd: 0,
       priceUnit: 'image',
       priceLabel: 'Local · Free',
-      supportedModes: ['text-to-image'],
+      supportedModes: isTrue2k ? ['text-to-image', 'upscale'] : ['text-to-image'],
+      ...(isTrue2k
+        ? {
+            supportsReferenceImages: true,
+            capabilities: {
+              aspectRatios: ['9:16', '3:4', '16:9', '1:1', '4:3'],
+              defaultAspectRatio: '9:16',
+              resolutions: ['2K', '1080p'],
+              defaultResolution: '2K',
+              maxInputImages: 1,
+            },
+          }
+        : {}),
       aliases: ['local-h3-image', 'local/h3-image'],
     },
   ];
@@ -324,14 +411,26 @@ export async function testLocalVideoConnection(
     }
     const stats = (await res.json().catch(() => null)) as {
       system?: { comfyui_version?: string };
-      devices?: Array<{ name?: string }>;
+      devices?: Array<{ name?: string; vram_free?: number }>;
     } | null;
     const device = stats?.devices?.[0]?.name;
+    const vramFreeGb =
+      typeof stats?.devices?.[0]?.vram_free === 'number' && stats.devices[0].vram_free > 0
+        ? `${(stats.devices[0].vram_free / 1024 ** 3).toFixed(1)} GiB free`
+        : null;
     const ver = stats?.system?.comfyui_version;
-    const meta = [ver ? `v${ver}` : null, device || null].filter(Boolean).join(' · ');
+    const meta = [ver ? `v${ver}` : null, device || null, engine === 'comfyui-h3-2k' ? vramFreeGb : null]
+      .filter(Boolean)
+      .join(' · ');
+    const engineLabel =
+      engine === 'freevideo'
+        ? 'FreeVideo'
+        : engine === 'comfyui-h3-2k'
+          ? 'ComfyUI H3 True-2K'
+          : 'ComfyUI';
     return {
       ok: true,
-      message: `Connected to local ${engine === 'freevideo' ? 'FreeVideo' : 'ComfyUI'}${meta ? ` (${meta})` : ''}`,
+      message: `Connected to local ${engineLabel}${meta ? ` (${meta})` : ''}`,
       modelCount,
       latencyMs: Date.now() - startedAt,
     };
@@ -420,25 +519,28 @@ function inferMimeTypeFromFilename(filename: string, fallback = 'video/mp4'): st
   return fallback;
 }
 
-async function uploadComfyImage(
+async function uploadComfyMedia(
   baseUrl: string,
   apiKey: string | undefined,
   media: string | Buffer,
   fallbackName: string,
   signal?: AbortSignal,
-): Promise<string> {
+  subfolder?: string,
+): Promise<{ remoteName: string; sha256: string }> {
   const resolved = await resolveInputMedia(media, fallbackName, signal);
+  const sha256 = createHash('sha256').update(resolved.buffer).digest('hex');
   const form = new FormData();
   const uint8 = new Uint8Array(resolved.buffer);
   form.append('image', new Blob([uint8], { type: resolved.mimeType }), resolved.filename);
   form.append('type', 'input');
   form.append('overwrite', 'true');
+  if (subfolder) form.append('subfolder', subfolder);
 
   const res = await fetch(`${baseUrl}/upload/image`, {
     method: 'POST',
     headers: buildAuthHeaders(apiKey),
     body: form,
-    signal: withTimeout(signal, 60_000),
+    signal: withTimeout(signal, 120_000),
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
@@ -448,7 +550,75 @@ async function uploadComfyImage(
   if (!json?.name) {
     throw new Error('ComfyUI /upload/image returned no filename');
   }
-  return json.subfolder ? `${json.subfolder}/${json.name}` : json.name;
+  return {
+    remoteName: json.subfolder ? `${json.subfolder}/${json.name}` : json.name,
+    sha256,
+  };
+}
+
+async function uploadComfyImage(
+  baseUrl: string,
+  apiKey: string | undefined,
+  media: string | Buffer,
+  fallbackName: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const { remoteName } = await uploadComfyMedia(baseUrl, apiKey, media, fallbackName, signal);
+  return remoteName;
+}
+
+async function sendComfyInterrupt(baseUrl: string, apiKey?: string): Promise<void> {
+  try {
+    await fetch(`${baseUrl}/interrupt`, {
+      method: 'POST',
+      headers: buildAuthHeaders(apiKey, { 'Content-Type': 'application/json' }),
+      body: '{}',
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    /* best effort interrupt */
+  }
+}
+
+async function maybeFreeComfyUnetFamily(
+  baseUrl: string,
+  apiKey: string | undefined,
+  targetFamily: H3UnetFamily,
+  onProgress?: (status: string) => void | Promise<void>,
+): Promise<void> {
+  const prev = h3LastFamilyByBaseUrl.get(baseUrl);
+  if (prev && prev !== targetFamily) {
+    await onProgress?.(`[G4] Switching H3 UNet family (${prev} -> ${targetFamily}), freeing VRAM...`);
+    try {
+      await fetch(`${baseUrl}/free`, {
+        method: 'POST',
+        headers: buildAuthHeaders(apiKey, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ unload_models: true, free_memory: true }),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      /* continue gracefully */
+    }
+  }
+  h3LastFamilyByBaseUrl.set(baseUrl, targetFamily);
+}
+
+async function probeComfySaveVideoInfo(
+  baseUrl: string,
+  apiKey: string | undefined,
+  signal?: AbortSignal,
+): Promise<H3SaveVideoSchemaInfo | null> {
+  try {
+    const res = await fetch(`${baseUrl}/object_info/SaveVideo`, {
+      method: 'GET',
+      headers: buildAuthHeaders(apiKey, { Accept: 'application/json' }),
+      signal: withTimeout(signal, 10_000),
+    });
+    if (!res.ok) return null;
+    return (await res.json().catch(() => null)) as H3SaveVideoSchemaInfo | null;
+  } catch {
+    return null;
+  }
 }
 
 async function loadCustomWorkflowTemplate(vars: Record<string, string | number>): Promise<Record<string, unknown> | null> {
@@ -664,11 +834,15 @@ async function runComfyPromptAndDownload(opts: {
   apiKey?: string;
   workflow: Record<string, unknown>;
   preferImages?: boolean;
+  timeoutMs?: number;
+  interruptOnAbort?: boolean;
+  progressPrefix?: string;
   signal?: AbortSignal;
   onProgress?: (status: string) => void | Promise<void>;
 }): Promise<LocalGenerationResult> {
   const clientId = `opentv-${randomUUID()}`;
-  await opts.onProgress?.('Submitting workflow to local server...');
+  const prefix = opts.progressPrefix ? `${opts.progressPrefix} ` : '';
+  await opts.onProgress?.(`${prefix}Submitting workflow to local server...`);
 
   const promptRes = await fetch(`${opts.baseUrl}/prompt`, {
     method: 'POST',
@@ -686,59 +860,75 @@ async function runComfyPromptAndDownload(opts: {
     error?: unknown;
     node_errors?: Record<string, unknown>;
   };
-  if (promptJson.error) {
-    throw new Error(`Local server rejected prompt: ${JSON.stringify(promptJson.error)}`);
+  if (promptJson.error || (promptJson.node_errors && Object.keys(promptJson.node_errors).length > 0)) {
+    throw new Error(`Local server rejected prompt: ${JSON.stringify(promptJson.error ?? promptJson.node_errors)}`);
   }
   const promptId = promptJson.prompt_id;
   if (!promptId) {
     throw new Error('Local server /prompt response missing prompt_id');
   }
 
-  await opts.onProgress?.(`Queued local job ${promptId}...`);
+  await opts.onProgress?.(`${prefix}Queued local job ${promptId}...`);
 
-  const deadline = Date.now() + 15 * 60_000;
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(60_000, opts.timeoutMs ?? 15 * 60_000);
+  const deadline = startedAt + timeoutMs;
   let pollDelayMs = 150;
   let completedEntry: Record<string, unknown> | null = null;
 
-  while (Date.now() < deadline) {
-    if (opts.signal?.aborted) {
-      throw new Error('Local generation cancelled by user');
+  const onAbort = () => {
+    if (opts.interruptOnAbort) {
+      void sendComfyInterrupt(opts.baseUrl, opts.apiKey);
     }
+  };
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
 
-    const histRes = await fetch(`${opts.baseUrl}/history/${encodeURIComponent(promptId)}`, {
-      method: 'GET',
-      headers: buildAuthHeaders(opts.apiKey, { Accept: 'application/json' }),
-      signal: withTimeout(opts.signal, 15_000),
-    });
+  try {
+    while (Date.now() < deadline) {
+      if (opts.signal?.aborted) {
+        if (opts.interruptOnAbort) await sendComfyInterrupt(opts.baseUrl, opts.apiKey);
+        throw new Error('Local generation cancelled by user');
+      }
 
-    if (histRes.ok) {
-      const histJson = (await histRes.json().catch(() => null)) as Record<string, Record<string, unknown>> | null;
-      const entry = histJson?.[promptId];
-      if (entry && typeof entry === 'object') {
-        const statusObj = entry.status as { status_str?: string; completed?: boolean; messages?: unknown[] } | undefined;
-        const statusStr = statusObj?.status_str?.toLowerCase();
-        if (statusStr === 'error' || statusStr === 'failed') {
-          throw new Error(
-            `Local generation failed (${promptId}): ${JSON.stringify(statusObj?.messages ?? statusObj)}`,
-          );
-        }
-        const items = extractComfyOutputs(entry, opts.preferImages);
-        if (statusObj?.completed === true || statusStr === 'success' || items.length > 0) {
-          completedEntry = entry;
-          break;
+      const histRes = await fetch(`${opts.baseUrl}/history/${encodeURIComponent(promptId)}`, {
+        method: 'GET',
+        headers: buildAuthHeaders(opts.apiKey, { Accept: 'application/json' }),
+        signal: withTimeout(opts.signal, 15_000),
+      });
+
+      if (histRes.ok) {
+        const histJson = (await histRes.json().catch(() => null)) as Record<string, Record<string, unknown>> | null;
+        const entry = histJson?.[promptId];
+        if (entry && typeof entry === 'object') {
+          const statusObj = entry.status as { status_str?: string; completed?: boolean; messages?: unknown[] } | undefined;
+          const statusStr = statusObj?.status_str?.toLowerCase();
+          if (statusStr === 'error' || statusStr === 'failed') {
+            throw new Error(
+              `Local generation failed (${promptId}): ${JSON.stringify(statusObj?.messages ?? statusObj)}`,
+            );
+          }
+          const items = extractComfyOutputs(entry, opts.preferImages);
+          if (statusObj?.completed === true || statusStr === 'success' || items.length > 0) {
+            completedEntry = entry;
+            break;
+          }
         }
       }
-    }
 
-    await opts.onProgress?.(`Generating locally (${promptId})...`);
-    await delay(pollDelayMs, undefined, { signal: opts.signal }).catch(() => {
-      throw new Error('Local generation cancelled');
-    });
-    pollDelayMs = Math.min(1500, Math.round(pollDelayMs * 1.6));
+      const elapsedSec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+      await opts.onProgress?.(`${prefix}Generating locally (${promptId} · ${elapsedSec}s)...`);
+      await delay(pollDelayMs, undefined, { signal: opts.signal }).catch(() => {
+        throw new Error('Local generation cancelled');
+      });
+      pollDelayMs = Math.min(2500, Math.round(pollDelayMs * 1.6));
+    }
+  } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
   }
 
   if (!completedEntry) {
-    throw new Error(`Local generation timed out waiting for job ${promptId}`);
+    if (opts.interruptOnAbort) await sendComfyInterrupt(opts.baseUrl, opts.apiKey);
+    throw new Error(`Local generation timed out after ${Math.round(timeoutMs / 1000)}s waiting for job ${promptId}`);
   }
 
   const outputItems = extractComfyOutputs(completedEntry, opts.preferImages);
@@ -758,7 +948,7 @@ async function runComfyPromptAndDownload(opts: {
     const viewRes = await fetch(viewUrl, {
       method: 'GET',
       headers: buildAuthHeaders(opts.apiKey),
-      signal: withTimeout(opts.signal, 120_000),
+      signal: withTimeout(opts.signal, 300_000),
     });
     if (!viewRes.ok) {
       throw new Error(`Failed to download local output ${filename} (HTTP ${viewRes.status})`);
@@ -772,7 +962,7 @@ async function runComfyPromptAndDownload(opts: {
     outputs.push({ buffer, mimeType, sourceUrl: viewUrl });
   }
 
-  await opts.onProgress?.('Local generation complete');
+  await opts.onProgress?.(`${prefix}Local generation complete`);
   return { outputs, predictionId: promptId };
 }
 
@@ -1098,11 +1288,235 @@ async function generateViaH3cCli(opts: LocalVideoGenerationOptions): Promise<Loc
   }
 }
 
+async function generateViaComfyH3True2k(
+  opts: LocalVideoGenerationOptions,
+): Promise<LocalGenerationResult> {
+  const baseUrl = cleanHttpBaseUrl(opts.baseUrl);
+  const notesMap = parseNotesMap(opts.notes);
+  const extra = opts.extraParams ?? {};
+  const { cleanedPrompt, directives } = parseH3Directives(opts.prompt);
+
+  const skipGate =
+    extra.h3SkipRedlineGate === true ||
+    ['1', 'true', 'yes'].includes((directives.skip_gate ?? '').toLowerCase());
+  const redlineIssues = auditH3PromptRedlines(cleanedPrompt);
+  if (redlineIssues.length > 0 && !skipGate) {
+    const summary = redlineIssues.map((issue) => `${issue.message} (${issue.messageZh})`).join(' | ');
+    throw new Error(`H3 v4 redline preflight blocked G4 dispatch: ${summary}`);
+  }
+
+  const rawWf = (
+    (typeof extra.h3Workflow === 'string' && extra.h3Workflow.trim()) ||
+    directives.wf ||
+    (opts.mode === 'video-extend' ? '08' : opts.mode === 'first-last-frame' ? '03' : 'auto')
+  ).toLowerCase() as H3WorkflowCode;
+
+  const parseOptNum = (v: unknown): number | undefined => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return undefined;
+  };
+
+  const framesOverride = parseOptNum(extra.h3Frames) ?? parseOptNum(directives.frames);
+  const guideFrameIdx = parseOptNum(extra.h3GuideFrameIdx) ?? parseOptNum(directives.guide_frame);
+  const guideRefSpec =
+    (typeof extra.h3GuideRef === 'string' && extra.h3GuideRef.trim()) || directives.guide_ref?.trim() || '';
+  const useContextWindows =
+    extra.h3UseContextWindows === true ||
+    ['1', 'true', 'yes', 'on'].includes((directives.ctx_win ?? '').toLowerCase());
+  const crf = parseOptNum(extra.h3Crf) ?? parseOptNum(directives.crf) ?? 19.0;
+  const steps = parseOptNum(extra.h3Steps) ?? parseOptNum(directives.steps) ?? 20;
+  const tailFrames = parseOptNum(extra.h3TailFrames) ?? parseOptNum(directives.tail_frames) ?? 22;
+  const dropPrefix = !['0', 'false', 'no'].includes((directives.drop_prefix ?? '1').toLowerCase());
+  const outWidthOverride = parseOptNum(directives.out_w);
+  const outHeightOverride = parseOptNum(directives.out_h);
+  const blockId = (typeof extra.blockId === 'string' && extra.blockId.trim()) || directives.block_id || undefined;
+  const seed = opts.seed ?? Math.floor(Math.random() * 2_147_483_647);
+
+  const timeoutSec =
+    parseOptNum(directives.timeout_s) ??
+    parseOptNum(notesMap.timeoutsec) ??
+    2400;
+
+  // Resolve ordered candidate reference images
+  const candidateRefs: Array<string | Buffer> = [];
+  if (opts.referenceImages?.length) {
+    candidateRefs.push(...opts.referenceImages);
+  } else {
+    if (opts.image) candidateRefs.push(opts.image);
+    if (opts.lastImage) candidateRefs.push(opts.lastImage);
+  }
+
+  const wantsAddGuide = rawWf === '07' || (rawWf === 'auto' && Boolean(guideRefSpec || guideFrameIdx !== undefined));
+  let guideMedia: string | Buffer | undefined;
+  let refPool = [...candidateRefs];
+
+  if (wantsAddGuide) {
+    if (guideRefSpec === '' || guideRefSpec.toLowerCase() === 'last') {
+      if (refPool.length === 0) {
+        throw new Error('H3 workflow 07 (AddGuide) needs at least 1 connected image for the timed anchor.');
+      }
+      guideMedia = refPool.pop();
+    } else if (/^\d+$/.test(guideRefSpec)) {
+      const idx = Number(guideRefSpec) - 1;
+      if (idx < 0 || idx >= refPool.length) {
+        throw new Error(`H3 workflow 07 guide_ref=${guideRefSpec} is out of range for ${refPool.length} connected image(s).`);
+      }
+      [guideMedia] = refPool.splice(idx, 1);
+    } else {
+      guideMedia = guideRefSpec;
+    }
+  }
+
+  const prevVideoMedia: string | Buffer | undefined =
+    opts.video || (directives.prev_video?.trim() ? directives.prev_video.trim() : undefined);
+
+  const objInfo = await probeComfySaveVideoInfo(baseUrl, opts.apiKey, opts.signal);
+
+  let firstFrameName: string | undefined;
+  let lastFrameName: string | undefined;
+  let guideImageName: string | undefined;
+  let prevVideoName: string | undefined;
+  const refImageNames: string[] = [];
+
+  const isFlWorkflow =
+    rawWf === '03' ||
+    rawWf === '05' ||
+    (rawWf === 'auto' &&
+      !prevVideoMedia &&
+      !wantsAddGuide &&
+      (opts.model.toLowerCase().includes('fl2va') || Boolean(opts.image)) &&
+      (opts.referenceImages?.length ?? 0) === 0);
+
+  if (isFlWorkflow) {
+    const first = opts.image ?? candidateRefs[0];
+    if (first) {
+      await opts.onProgress?.('[G4] Uploading FL2VA first frame...');
+      firstFrameName = (await uploadComfyMedia(baseUrl, opts.apiKey, first, 'first_frame.png', opts.signal, 'opentv_g4')).remoteName;
+    }
+    if (opts.lastImage && rawWf !== '05') {
+      await opts.onProgress?.('[G4] Uploading FL2VA last frame...');
+      lastFrameName = (await uploadComfyMedia(baseUrl, opts.apiKey, opts.lastImage, 'last_frame.png', opts.signal, 'opentv_g4')).remoteName;
+    }
+  } else {
+    const seenHashes = new Set<string>();
+    if (guideMedia) {
+      await opts.onProgress?.(`[G4] Uploading AddGuide anchor (@${guideFrameIdx ?? -1})...`);
+      const uploadedGuide = await uploadComfyMedia(
+        baseUrl,
+        opts.apiKey,
+        guideMedia,
+        `guide_f${guideFrameIdx ?? -1}.png`,
+        opts.signal,
+        'opentv_g4',
+      );
+      guideImageName = uploadedGuide.remoteName;
+      seenHashes.add(uploadedGuide.sha256);
+    }
+
+    const dedupedUploads: string[] = [];
+    for (let i = 0; i < refPool.length; i++) {
+      const resolved = await resolveInputMedia(refPool[i], `ref_${i + 1}.png`, opts.signal);
+      const digest = createHash('sha256').update(resolved.buffer).digest('hex');
+      if (seenHashes.has(digest)) {
+        continue;
+      }
+      seenHashes.add(digest);
+      if (dedupedUploads.length >= 4) {
+        throw new Error(
+          `Too many Ref2VA reference images (>4 unique images). Keep 2-4 role-separated refs (<Picture 1..4>) to prevent 96GB G4 OOM.`,
+        );
+      }
+      await opts.onProgress?.(`[G4] Uploading Ref2VA <Picture ${dedupedUploads.length + 1}>...`);
+      const uploaded = await uploadComfyMedia(
+        baseUrl,
+        opts.apiKey,
+        resolved.buffer,
+        `ref_${dedupedUploads.length + 1}.png`,
+        opts.signal,
+        'opentv_g4',
+      );
+      dedupedUploads.push(uploaded.remoteName);
+    }
+    refImageNames.push(...dedupedUploads);
+
+    if (prevVideoMedia) {
+      await opts.onProgress?.('[G4] Uploading previous video clip for wf=08 extend...');
+      const resolvedVid = await resolveInputMedia(prevVideoMedia, 'prev_video.mp4', opts.signal);
+      const uploadedVid = await uploadComfyMedia(
+        baseUrl,
+        opts.apiKey,
+        resolvedVid.buffer,
+        resolvedVid.filename.endsWith('.mp4') ? resolvedVid.filename : 'prev_video.mp4',
+        opts.signal,
+        'opentv_g4',
+      );
+      prevVideoName = uploadedVid.remoteName;
+    }
+  }
+
+  const built = buildH3True2kWorkflow({
+    workflowCode: rawWf,
+    modelId: opts.model,
+    prompt: cleanedPrompt,
+    durationSec: opts.duration,
+    framesOverride,
+    aspectRatio: opts.aspectRatio,
+    resolution: opts.resolution ?? '2k',
+    outWidthOverride,
+    outHeightOverride,
+    steps,
+    seed,
+    crf,
+    useContextWindows,
+    blockId,
+    firstFrameName,
+    lastFrameName,
+    refImageNames,
+    guideImageName,
+    guideFrameIdx,
+    prevVideoName,
+    tailFrames,
+    dropPrefix,
+    objInfo,
+  });
+
+  await maybeFreeComfyUnetFamily(baseUrl, opts.apiKey, built.family, opts.onProgress);
+
+  const result = await runComfyPromptAndDownload({
+    baseUrl,
+    apiKey: opts.apiKey,
+    workflow: built.workflow,
+    preferImages: false,
+    timeoutMs: timeoutSec * 1000,
+    interruptOnAbort: true,
+    progressPrefix: `[G4 wf=${built.resolvedWorkflowCode} ${built.frames}f/${built.durationSec}s ${built.outWidth}×${built.outHeight}]`,
+    signal: opts.signal,
+    onProgress: opts.onProgress,
+  });
+
+  return {
+    ...result,
+    meta: {
+      workflowCode: built.resolvedWorkflowCode,
+      frames: built.frames,
+      outWidth: built.outWidth,
+      outHeight: built.outHeight,
+    },
+  };
+}
+
 export async function generateLocalVideo(
   opts: LocalVideoGenerationOptions,
 ): Promise<LocalGenerationResult> {
   const engine = detectLocalVideoEngine({ baseUrl: opts.baseUrl, notes: opts.notes });
 
+  if (engine === 'comfyui-h3-2k') {
+    return generateViaComfyH3True2k(opts);
+  }
   if (engine === 'h3c') {
     const release = await reserveH3('use');
     return generateViaH3cCli(opts).finally(release);
@@ -1210,6 +1624,42 @@ export async function generateLocalImage(
 
   if (engine === 'h3c') {
     throw new Error('h3.c CLI engine only supports video generation. Use FreeVideo/ComfyUI or a cloud image model for still images.');
+  }
+
+  // Colab G4 / ComfyUI H3 True-2K FP32 zero-VRAM-eviction still SuperHD (wf=09 / 09b)
+  if (engine === 'comfyui-h3-2k' && (opts.mode === 'upscale' || opts.referenceImages?.length)) {
+    const srcImage = opts.referenceImages?.[0];
+    if (!srcImage) {
+      throw new Error('ComfyUI H3 FP32 SuperHD upscale requires a source image.');
+    }
+    const baseUrl = cleanHttpBaseUrl(opts.baseUrl);
+    await opts.onProgress?.('[G4] Uploading still image for FP32 SuperHD...');
+    const { remoteName } = await uploadComfyMedia(baseUrl, opts.apiKey, srcImage, 'still_src.png', opts.signal, 'opentv_g4');
+    const built = buildH3Wf09StillSuperHd2k({
+      imageName: remoteName,
+      aspectRatio: opts.aspectRatio,
+      resolution: opts.resolution ?? '2k',
+      filenamePrefix: opts.aspectRatio === '3:4' ? 'opentv_2k/cover_3x4' : 'opentv_2k/still_9x16',
+    });
+    const res = await runComfyPromptAndDownload({
+      baseUrl,
+      apiKey: opts.apiKey,
+      workflow: built.workflow,
+      preferImages: true,
+      timeoutMs: 300_000,
+      interruptOnAbort: true,
+      progressPrefix: `[G4 FP32 SuperHD ${built.outWidth}×${built.outHeight}]`,
+      signal: opts.signal,
+      onProgress: opts.onProgress,
+    });
+    return {
+      ...res,
+      meta: {
+        workflowCode: opts.aspectRatio === '3:4' ? '09b' : '09',
+        outWidth: built.outWidth,
+        outHeight: built.outHeight,
+      },
+    };
   }
 
   // ComfyUI / FreeVideo image workflow

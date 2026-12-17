@@ -190,6 +190,7 @@ export const EditorNode: React.FC<NodeProps> = ({ id, data, selected }) => {
         fps: compacted.fps,
         keepClipAudio: compacted.keepClipAudio,
         burnSubtitles: compacted.burnSubtitles,
+        masteringProfile: compacted.masteringProfile,
       });
       return;
     }

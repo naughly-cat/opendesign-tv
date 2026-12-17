@@ -8,6 +8,14 @@ export function isSeedanceModel(model: string): boolean {
   return model.trim().replace(/^opendesign:/i, '').split('/').some(part => seedanceId.test(part));
 }
 
+export function isLoopbackBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl?.trim()) return false;
+  const endpoint = URL.parse(baseUrl.trim());
+  if (!endpoint) return false;
+  const host = endpoint.hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
 export function isArkProvider(providerId: string, baseUrl: string): boolean {
   const endpoint = URL.parse(baseUrl);
   return /^(?:volcengine-)?ark(?:-|$)/i.test(providerId) ||

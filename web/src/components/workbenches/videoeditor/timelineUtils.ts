@@ -372,14 +372,16 @@ export function buildInitialTimelineFromCanvas(
   const subtitles = importSubtitlesFromCanvas(canvas);
   const lastRendered = editorNode?.data.outputAssets?.find((a) => a.kind === 'video');
 
+  const nodeRes = editorNode?.data.resolution?.trim().toLowerCase();
   return {
     aspectRatio: normalizeTimelineAspectRatio(editorNode?.data.aspectRatio),
     fps: editorNode?.data.fps && editorNode.data.fps > 0 ? editorNode.data.fps : 24,
-    resolution: editorNode?.data.resolution === '1080p' ? '1080p' : '720p',
+    resolution: nodeRes === '2k' ? '2k' : nodeRes === '1080p' ? '1080p' : '720p',
     clips,
     subtitles,
     burnSubtitles: subtitles.length > 0,
-    keepClipAudio: true,
+    keepClipAudio: editorNode?.data.keepClipAudio !== false,
+    ...(editorNode?.data.masteringProfile ? { masteringProfile: editorNode.data.masteringProfile } : {}),
     ...(lastRendered?.relativePath ? { lastRenderedAssetPath: lastRendered.relativePath } : {}),
   };
 }

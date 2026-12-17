@@ -15,6 +15,7 @@ import type {
   AgentTurnFeedback,
   AgentUsage,
 } from './agent-types.ts';
+import type { H3WorkflowCode } from './h3-2k.ts';
 import type { LinkBilling } from './link-billing.ts';
 import type { NodeStylePresets } from './node-presets.ts';
 import type {
@@ -25,6 +26,7 @@ import type {
 } from './ui-preferences.ts';
 
 export * from './agent-types.ts';
+export * from './h3-2k.ts';
 export * from './local-h3-types.ts';
 export type { NodeStylePresets };
 
@@ -157,7 +159,25 @@ export interface ConsistencyLock {
   styleId?: string;
   paletteId?: string;
   stylePrompt?: string;
+  /** Controls whether locked refs prepend before or append after directly wired video refs. */
+  videoImageOrder?: 'refs-first' | 'refs-after-direct';
+  /** When false, keep image consistency refs without injecting Chinese entity/style text into prompts. */
+  injectPromptText?: boolean;
 }
+
+export interface NodeTakeQaAudit {
+  audioWavPath?: string;
+  filmstripPath?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  durationSec?: number;
+  audioSampleRate?: number;
+  workflowCode?: string;
+  frames?: number;
+}
+
+export type MasteringProfile = 'standard' | 'douyin-2k-48k';
 
 export interface NodeTake {
   id: string;
@@ -182,6 +202,7 @@ export interface NodeTake {
    * Older video outputs may instead contain the requested duration. */
   outputMetadataSource?: 'file';
   outputAssets?: AssetRef[];
+  qaAudit?: NodeTakeQaAudit;
 }
 
 export interface ScriptShot {
@@ -387,11 +408,12 @@ export interface EditorSubtitleItem {
 export interface EditorTimelineState {
   aspectRatio: '16:9' | '9:16' | '1:1' | '4:3';
   fps: number;
-  resolution: '720p' | '1080p';
+  resolution: '720p' | '1080p' | '2k';
   clips: EditorTimelineClip[];
   subtitles: EditorSubtitleItem[];
   burnSubtitles?: boolean;
   keepClipAudio?: boolean;
+  masteringProfile?: MasteringProfile;
   lastRenderedAssetPath?: string;
 }
 
@@ -431,6 +453,16 @@ export interface CanvasNodeData extends Record<string, unknown> {
   adaptImageInput?: { edge: CanvasEdge; prompt?: string; mode?: string; native: boolean };
   keepClipAudio?: boolean;
   burnSubtitles?: boolean;
+  masteringProfile?: MasteringProfile;
+  h3Workflow?: H3WorkflowCode;
+  h3Frames?: number;
+  h3GuideFrameIdx?: number;
+  h3GuideRef?: string;
+  h3UseContextWindows?: boolean;
+  h3Crf?: number;
+  h3Steps?: number;
+  h3TailFrames?: number;
+  h3SkipRedlineGate?: boolean;
   voiceId?: string;
   seed?: number;
   fps?: number;

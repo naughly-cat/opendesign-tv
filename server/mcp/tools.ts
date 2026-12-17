@@ -2759,12 +2759,18 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         )
         .optional(),
       keepClipAudio: z.boolean().optional(),
+      burnSubtitles: z.boolean().optional(),
+      masteringProfile: z
+        .enum(['standard', 'douyin-2k-48k'])
+        .optional()
+        .describe('Optional broadcast mastering mode ("douyin-2k-48k" enables 48kHz, zero-setpts, -9.5 LUFS static linear calibration & GB 45438 metadata passthrough).'),
     },
     handler: async (args, deps) => {
       const project = await deps.projectStore.getProject(String(args.projectId));
       const defaults = resolveDefaultDimensions(project.aspectRatio);
-      const width = args.width ?? defaults.width;
-      const height = args.height ?? defaults.height;
+      const isDouyin2k = args.masteringProfile === 'douyin-2k-48k';
+      const width = args.width ?? (isDouyin2k && project.aspectRatio === '9:16' ? 1440 : defaults.width);
+      const height = args.height ?? (isDouyin2k && project.aspectRatio === '9:16' ? 2560 : defaults.height);
       const fps = args.fps ?? 24;
 
       const resolvedClips = await Promise.all(
@@ -2833,7 +2839,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           fps,
           subtitlesSrt: args.subtitlesSrt,
           subtitles: args.subtitles,
+          burnSubtitles: args.burnSubtitles,
           keepClipAudio: args.keepClipAudio ?? true,
+          masteringProfile: args.masteringProfile,
         });
         deps.signal?.throwIfAborted();
       } catch (error) {

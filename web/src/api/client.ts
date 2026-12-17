@@ -636,8 +636,9 @@ export const api = {
       burnSubtitles?: boolean;
       timeline?: EditorTimelineState;
       keepClipAudio?: boolean;
-      resolution?: '720p' | '1080p';
+      resolution?: '720p' | '1080p' | '2k';
       fps?: number;
+      masteringProfile?: import('@shared/types').MasteringProfile;
     },
   ): Promise<{ job?: WorkflowJob; asset?: AssetItem; canvas?: CanvasDocument }> {
     return requestJob(`/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/stitch`, {

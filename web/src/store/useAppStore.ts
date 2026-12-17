@@ -966,8 +966,9 @@ export interface AppState {
     burnSubtitles?: boolean;
     timeline?: EditorTimelineState;
     keepClipAudio?: boolean;
-    resolution?: '720p' | '1080p';
+    resolution?: '720p' | '1080p' | '2k';
     fps?: number;
+    masteringProfile?: import('@shared/types').MasteringProfile;
     silentToast?: boolean;
   }) => Promise<AssetItem | undefined>;
 
@@ -3586,6 +3587,8 @@ function createAppStore(
       styleId: current.consistencyLock?.styleId,
       paletteId: current.consistencyLock?.paletteId,
       stylePrompt: current.consistencyLock?.stylePrompt,
+      videoImageOrder: current.consistencyLock?.videoImageOrder,
+      injectPromptText: current.consistencyLock?.injectPromptText,
       ...patch,
     };
     const nextCanvasDoc: CanvasDocument = {

@@ -1,6 +1,16 @@
-import { isArkProvider } from './compatible-provider.ts';
+import { isArkProvider, isLoopbackBaseUrl } from './compatible-provider.ts';
 import { canonicalizeImageMode } from './model-capabilities.ts';
 import type { ModelDescriptor } from './types.ts';
+
+const localImageSizes: Record<string, Record<string, string>> = {
+  '720P': { '9:16': '768x1344', '16:9': '1344x768', '3:4': '896x1184', '4:3': '1184x896', '1:1': '1024x1024' },
+  '1K': { '9:16': '768x1344', '16:9': '1344x768', '3:4': '896x1184', '4:3': '1184x896', '1:1': '1024x1024' },
+  '1080P': { '9:16': '1080x1920', '16:9': '1920x1080', '3:4': '1080x1440', '4:3': '1440x1080', '1:1': '1080x1080' },
+  '1.5K': { '9:16': '1152x2048', '16:9': '2048x1152', '3:4': '1080x1440', '4:3': '1440x1080', '1:1': '1536x1536' },
+  '2K': { '9:16': '1440x2560', '16:9': '2560x1440', '3:4': '1080x1440', '4:3': '1440x1080', '1:1': '2048x2048' },
+  '3K': { '9:16': '2304x4096', '16:9': '4096x2304', '3:4': '2592x3456', '4:3': '3456x2592', '1:1': '3072x3072' },
+  '4K': { '9:16': '3024x5376', '16:9': '5376x3024', '3:4': '3456x4608', '4:3': '4608x3456', '1:1': '4096x4096' },
+};
 
 const sizes: Record<string, Record<string, string>> = {
   '1K': { '1:1': '1024x1024', '16:9': '1280x720', '9:16': '720x1280', '4:3': '1152x864', '3:4': '864x1152' },
@@ -54,10 +64,44 @@ export function compatibleImageSpec(
 ): { error?: string; size?: string } {
   const ark = isArkProvider(providerId, baseUrl);
   const model = typeof entry === 'string' ? entry : entry.id;
-  const features = ark ? arkImageFeatures(model, typeof entry === 'string' ? undefined : entry) : undefined;
+  const descriptor = typeof entry === 'string' ? undefined : entry;
+  const localLoopback = !ark && isLoopbackBaseUrl(baseUrl);
+  const features = ark ? arkImageFeatures(model, descriptor) : undefined;
   const profile = features?.capabilities;
   const mode = canonicalizeImageMode(params.mode) ?? 'text-to-image';
   const required = mode === 'upscale' ? mode : count || mode === 'image-to-image' ? 'image-to-image' : 'text-to-image';
+
+  if (localLoopback) {
+    const declaredModes = descriptor?.supportedModes?.map(canonicalizeImageMode).filter((m): m is NonNullable<typeof m> => Boolean(m));
+    const supportsEdit =
+      Boolean(descriptor?.supportsReferenceImages) ||
+      Boolean(declaredModes?.includes('image-to-image')) ||
+      Boolean(declaredModes?.includes('upscale'));
+    if (required === 'upscale' && !(declaredModes?.includes('upscale') || /upscal|superhd|2k|denoise/i.test(model))) {
+      return { error: `${model} does not support upscale on this local endpoint. 当前本地模型不支持高清放大。` };
+    }
+    if (required === 'image-to-image' && !supportsEdit) {
+      return { error: `${model} does not support image editing on this local endpoint. 当前本地模型不支持参考图编辑。` };
+    }
+    if (required === 'text-to-image' && declaredModes?.length && !declaredModes.includes('text-to-image')) {
+      return { error: `${model} does not support text-to-image. 当前本地模型不支持文生图。` };
+    }
+    if (mode !== 'text-to-image' && count === 0) {
+      return { error: `Local ${mode} requires a source image. 请连接原图。` };
+    }
+    if (mode === 'upscale' && count !== undefined && count !== 1) {
+      return { error: 'Local upscale requires exactly one source image. 高清放大仅支持一张原图。' };
+    }
+    const maxInputs = descriptor?.capabilities?.maxInputImages;
+    if (maxInputs !== undefined && count && count > maxInputs) {
+      return { error: `Local ${model} supports at most ${maxInputs} images.` };
+    }
+    const ratio = params.aspectRatio?.trim();
+    const resKey = (params.resolution?.trim() || descriptor?.capabilities?.defaultResolution || '').toUpperCase();
+    const size = ratio && ratio !== 'auto' ? localImageSizes[resKey || '2K']?.[ratio] : undefined;
+    return size ? { size } : {};
+  }
+
   if (required !== 'text-to-image' && !features?.supportedModes.includes(required)) {
     return { error: `${model} does not support image editing or upscale on this endpoint. 此渠道不支持参考编辑或高清放大。` };
   }

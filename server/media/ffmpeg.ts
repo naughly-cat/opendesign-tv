@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findExecutable, pathCandidates } from '../executables.ts';
 import { REPO_ROOT } from '../paths.ts';
+import type { MasteringProfile } from '../../shared/types.ts';
 
 
 const IMAGE_EXTENSIONS = new Set([
@@ -90,6 +91,8 @@ export interface StitchOptions {
   keepClipAudio?: boolean;
   /** De-click original sound at hard cuts, without overlapping or moving clips. */
   smoothClipAudio?: boolean;
+  /** Optional broadcast mastering profile ('douyin-2k-48k' enforces 48kHz, zero-setpts, -9.5 LUFS static linear calibration & GB 45438 metadata passthrough). */
+  masteringProfile?: MasteringProfile;
 }
 
 export interface StitchResult {
@@ -100,6 +103,10 @@ export interface StitchResult {
   height: number;
   sizeBytes: number;
   hasAudio: boolean;
+  audioSampleRate?: number;
+  integratedLufs?: number;
+  truePeakDbtp?: number;
+  lraLu?: number;
 }
 
 function formatSrtTimestamp(seconds: number): string {
@@ -315,18 +322,168 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
   };
 }
 
-async function runFfmpeg(ffmpegBin: string, args: string[], timeout = 300_000, signal?: AbortSignal, cwd?: string): Promise<string> {
+async function runFfmpegFull(
+  ffmpegBin: string,
+  args: string[],
+  timeout = 300_000,
+  signal?: AbortSignal,
+  cwd?: string,
+): Promise<{ stdout: string; stderr: string }> {
   signal?.throwIfAborted();
   try {
-    const { stdout } = await execFileAsync(ffmpegBin, args, { cwd, timeout, signal, maxBuffer: 16 * 1024 * 1024 });
+    const { stdout, stderr } = await execFileAsync(ffmpegBin, args, {
+      cwd,
+      timeout,
+      signal,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     signal?.throwIfAborted();
-    return stdout;
+    return { stdout, stderr };
   } catch (error) {
     signal?.throwIfAborted();
     const err = error as Error & { stderr?: string };
     const stderrTail = err.stderr ? err.stderr.slice(-1200) : err.message;
     throw new Error(`FFmpeg failed: ${stderrTail}`);
   }
+}
+
+async function runFfmpeg(ffmpegBin: string, args: string[], timeout = 300_000, signal?: AbortSignal, cwd?: string): Promise<string> {
+  const { stdout } = await runFfmpegFull(ffmpegBin, args, timeout, signal, cwd);
+  return stdout;
+}
+
+interface LoudnessMeasurement {
+  integratedLufs: number;
+  truePeakDbtp: number;
+  lraLu: number;
+}
+
+async function measureAudioLoudness(
+  ffmpegBin: string,
+  mediaPath: string,
+  signal?: AbortSignal,
+): Promise<LoudnessMeasurement | null> {
+  const { stderr } = await runFfmpegFull(
+    ffmpegBin,
+    [
+      '-hide_banner',
+      '-nostats',
+      '-i',
+      mediaPath,
+      '-af',
+      'loudnorm=I=-9.5:TP=-1.0:LRA=5:print_format=json',
+      '-f',
+      'null',
+      '-',
+    ],
+    120_000,
+    signal,
+  );
+  const start = stderr.lastIndexOf('{');
+  const end = stderr.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(stderr.slice(start, end + 1)) as {
+      input_i?: string;
+      input_tp?: string;
+      input_lra?: string;
+    };
+    const integratedLufs = Number(parsed.input_i);
+    const truePeakDbtp = Number(parsed.input_tp);
+    const lraLu = Number(parsed.input_lra);
+    if (!Number.isFinite(integratedLufs) || !Number.isFinite(truePeakDbtp)) return null;
+    return {
+      integratedLufs: Number(integratedLufs.toFixed(2)),
+      truePeakDbtp: Number(truePeakDbtp.toFixed(2)),
+      lraLu: Number.isFinite(lraLu) ? Number(lraLu.toFixed(2)) : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Two-pass 4x-oversampled STATIC linear loudness calibration to -9.5 ± 0.5 LUFS, TP <= -1.0 dBTP
+ * (zero dynamic loudnorm pumping, 48kHz stereo).
+ */
+async function calibrateDouyinTwoPassLinear(
+  ffmpegBin: string,
+  tempDir: string,
+  inputVideoPath: string,
+  outputVideoPath: string,
+  signal?: AbortSignal,
+  targetLufs = -9.5,
+): Promise<LoudnessMeasurement | null> {
+  const rawWav = path.join(tempDir, 'master-raw-48k.wav');
+  const calWav = path.join(tempDir, 'master-cal-48k.wav');
+  await runFfmpeg(
+    ffmpegBin,
+    ['-y', '-i', inputVideoPath, '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', rawWav],
+    120_000,
+    signal,
+  );
+  const initial = await measureAudioLoudness(ffmpegBin, rawWav, signal);
+  if (!initial || initial.integratedLufs <= -60) {
+    return initial;
+  }
+
+  let gainDb = targetLufs - initial.integratedLufs;
+  let measured = initial;
+  for (let pass = 0; pass < 6; pass++) {
+    const needsLimiter = initial.truePeakDbtp + gainDb > -1.8;
+    const af = needsLimiter
+      ? `volume=${gainDb.toFixed(3)}dB,aresample=192000,alimiter=limit=0.81:attack=4:release=45:level=disabled,aresample=48000`
+      : `volume=${gainDb.toFixed(3)}dB`;
+    await runFfmpeg(
+      ffmpegBin,
+      ['-y', '-i', rawWav, '-af', af, '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s24le', calWav],
+      120_000,
+      signal,
+    );
+    const next = await measureAudioLoudness(ffmpegBin, calWav, signal);
+    if (!next) break;
+    measured = next;
+    const err = targetLufs - measured.integratedLufs;
+    if (Math.abs(err) <= 0.3 && measured.truePeakDbtp <= -1.0) {
+      break;
+    }
+    gainDb += err * 1.15;
+  }
+
+  await runFfmpeg(
+    ffmpegBin,
+    [
+      '-y',
+      '-i',
+      inputVideoPath,
+      '-i',
+      calWav,
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-map_metadata',
+      '0',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-shortest',
+      '-movflags',
+      '+use_metadata_tags+faststart',
+      outputVideoPath,
+    ],
+    180_000,
+    signal,
+  );
+
+  return measured;
 }
 
 const encoders = new Map<string, Promise<string>>();
@@ -338,7 +495,13 @@ async function probeEncoder(ffmpeg: string): Promise<string> {
   throw new Error('FFmpeg needs libopenh264 or libx264 to export H.264 video');
 }
 
-export async function videoEncoderArgs(ffmpeg: string, width: number, height: number, fps: number): Promise<string[]> {
+export async function videoEncoderArgs(
+  ffmpeg: string,
+  width: number,
+  height: number,
+  fps: number,
+  masteringProfile: MasteringProfile = 'standard',
+): Promise<string[]> {
   if (![width, height].every(n => Number.isSafeInteger(n) && n > 0) || !Number.isFinite(fps) || fps <= 0) {
     throw new Error('Expected positive integer width and height and a positive finite frame rate');
   }
@@ -352,7 +515,27 @@ export async function videoEncoderArgs(ffmpeg: string, width: number, height: nu
     encoders.set(ffmpeg, probe);
   }
   const encoder = await probe;
-  if (encoder === 'libx264') return ['-c:v', encoder, '-preset', 'fast', '-crf', '20'];
+  if (encoder === 'libx264') {
+    if (masteringProfile === 'douyin-2k-48k') {
+      return [
+        '-c:v',
+        encoder,
+        '-profile:v',
+        'high',
+        '-preset',
+        'medium',
+        '-crf',
+        '18',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-colorspace',
+        'bt709',
+      ];
+    }
+    return ['-c:v', encoder, '-preset', 'fast', '-crf', '20'];
+  }
   const bitrate = Math.min(50_000_000, Math.max(500_000, Math.round(width * height * fps * 0.15)));
   return ['-c:v', encoder, '-b:v', String(bitrate)];
 }
@@ -489,10 +672,20 @@ function subtitleTimeline(cues: ReturnType<typeof captionCues>) {
 async function burnSubtitleVideo(
   ffmpeg: string, dir: string, input: string, output: string, srt: string,
   width: number, height: number, videoArgs: string[], signal?: AbortSignal,
+  masteringProfile: MasteringProfile = 'standard',
 ) {
+  const isDouyin2k = masteringProfile === 'douyin-2k-48k';
   const filters = await runFfmpeg(ffmpeg, ['-hide_banner', '-filters'], 15_000, signal);
-  const size = Math.max(14, Math.round(Math.min(width, height) * 0.055));
-  const cues = captionCues(srt, Math.max(1, Math.floor(width * 0.85 / size)));
+  const size = isDouyin2k
+    ? Math.max(20, Math.round(Math.min(width, height) * 0.0597))
+    : Math.max(14, Math.round(Math.min(width, height) * 0.055));
+  const rawCues = captionCues(srt, Math.max(1, Math.floor(width * (isDouyin2k ? 0.9 : 0.85) / size)));
+  const cues = isDouyin2k
+    ? rawCues.map((cue) => ({
+        ...cue,
+        text: cue.text.replace(/[，。！？、；：…,.!?;:]+$/u, ''),
+      }))
+    : rawCues;
   const args = ['-y', '-i', input];
   if (/\bsubtitles\s+V->V/.test(filters)) {
     // SRT uses a 288-unit ASS canvas. Keep the path relative to the private
@@ -503,7 +696,8 @@ async function burnSubtitleVideo(
     const font = process.platform === 'darwin' ? 'PingFang SC' : process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
     const fontSize = (size * 1.3 * 288 / height).toFixed(2);
     const outline = (size * 0.055 * 288 / height).toFixed(2);
-    const style = `FontName=${font},FontSize=${fontSize},Bold=1,Alignment=2,MarginV=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=${outline},Shadow=0`;
+    const marginV = isDouyin2k ? Math.round(288 * (1 - 0.7801) - (size * 1.3 * 288 / height) / 2) : 20;
+    const style = `FontName=${font},FontSize=${fontSize},Bold=1,Alignment=2,MarginV=${Math.max(12, marginV)},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=${outline},Shadow=0`;
     args.push('-vf', `subtitles=filename=burn.srt:force_style='${style}'`, '-map', '0:v:0');
   } else if (process.platform === 'darwin') {
     const { texts, concat } = subtitleTimeline(cues);
@@ -512,12 +706,14 @@ async function burnSubtitleVideo(
       writeFile(path.join(dir, 'captions.txt'), concat),
     ]);
     await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', renderCaptions], { cwd: dir, timeout: 60_000, signal });
+    const overlayY = isDouyin2k ? 'H*0.7801-h/2' : 'H*0.93-h';
     args.push('-f', 'concat', '-safe', '0', '-i', 'captions.txt',
-      '-filter_complex', '[0:v][1:v]overlay=x=0:y=H*0.93-h[v]', '-map', '[v]');
+      '-filter_complex', `[0:v][1:v]overlay=x=0:y=${overlayY}[v]`, '-map', '[v]');
   } else {
     throw new Error('Burning subtitles requires FFmpeg with the libass subtitles filter.');
   }
-  await runFfmpeg(ffmpeg, [...args, '-map', '0:a?', '-c:a', 'copy', ...videoArgs, '-pix_fmt', 'yuv420p', output], 300_000, signal, dir);
+  const metadataArgs = isDouyin2k ? ['-map_metadata', '0', '-movflags', '+use_metadata_tags+faststart'] : [];
+  await runFfmpeg(ffmpeg, [...args, '-map', '0:a?', ...metadataArgs, '-c:a', 'copy', ...videoArgs, '-pix_fmt', 'yuv420p', output], 300_000, signal, dir);
 }
 
 const VALID_XFADE_TRANSITIONS = new Set([
@@ -592,13 +788,16 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
   }
 
   const encode = (args: string[]) => runFfmpeg(ffmpeg, args, undefined, options.signal);
-  const width = options.width ?? 1080;
-  const height = options.height ?? 1920;
+  const masteringProfile: MasteringProfile = options.masteringProfile ?? 'standard';
+  const isDouyin2k = masteringProfile === 'douyin-2k-48k';
+  const sampleRate = isDouyin2k ? 48000 : 44100;
+  const width = options.width ?? (isDouyin2k ? 1440 : 1080);
+  const height = options.height ?? (isDouyin2k ? 2560 : 1920);
   const fps = options.fps ?? 24;
   const keepClipAudio = options.keepClipAudio ?? true;
   const transitions = options.clips.map((clip, i) =>
     i > 0 && Boolean(clip.transitionIn && VALID_XFADE_TRANSITIONS.has(clip.transitionIn)));
-  const videoArgs = await videoEncoderArgs(ffmpeg, width, height, fps);
+  const videoArgs = await videoEncoderArgs(ffmpeg, width, height, fps, masteringProfile);
 
   await mkdir(path.dirname(options.outputPath), { recursive: true });
   // Stage on the destination filesystem so publishing never copies a partial movie.
@@ -634,7 +833,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           '-t',
           String(segDur),
           '-i',
-          'anullsrc=channel_layout=stereo:sample_rate=44100',
+          `anullsrc=channel_layout=stereo:sample_rate=${sampleRate}`,
           '-vf',
           imageVf,
           ...videoArgs,
@@ -645,7 +844,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           '-b:a',
           '192k',
           '-ar',
-          '44100',
+          String(sampleRate),
           '-ac',
           '2',
           '-shortest',
@@ -660,8 +859,10 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         throw new Error(`Input clip has no video stream: ${absClipPath}`);
       }
 
-      const speed =
-        clip.speed !== undefined && Number.isFinite(clip.speed)
+      // Douyin true-2K mastering strictly forbids setpts/atempo speed-compression frame drops.
+      const speed = isDouyin2k
+        ? 1
+        : clip.speed !== undefined && Number.isFinite(clip.speed)
           ? Math.max(0.5, Math.min(2.0, clip.speed))
           : 1;
       const vf = buildClipVideoFilter(clip, width, height, fps, speed, false);
@@ -696,7 +897,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           '-t',
           String(silentDur),
           '-i',
-          'anullsrc=channel_layout=stereo:sample_rate=44100',
+          `anullsrc=channel_layout=stereo:sample_rate=${sampleRate}`,
         );
       }
 
@@ -708,6 +909,9 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
       if (useOriginalAudio) {
         const afParts: string[] = [];
+        if (isDouyin2k) {
+          afParts.push('highpass=f=60');
+        }
         if (speed !== 1) {
           afParts.push(`atempo=${speed.toFixed(4)}`);
         }
@@ -715,17 +919,19 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         if (clipVol !== 1) {
           afParts.push(`volume=${Math.max(0, clipVol)}`);
         }
-        // Only touch the inside edges of hard cuts. Existing transitions
-        // already have acrossfade, and the final audio mix comes later.
-        if (options.smoothClipAudio && options.clips.length > 1) {
+        // Anti-click boundary fades: 30ms in douyin-2k-48k mastering mode, 8ms in adaptation smooth mode.
+        if ((isDouyin2k || options.smoothClipAudio) && (isDouyin2k || options.clips.length > 1)) {
           const remaining = Math.max(0, probe.durationSec - Math.max(0, clip.trimStartSec ?? 0));
           const limit = trimSourceDur !== undefined ? trimSourceDur / speed :
             clip.durationSec && clip.durationSec > 0 ? clip.durationSec : Infinity;
           const seconds = Math.min(remaining / speed, limit);
-          const fade = Math.min(0.008, seconds / 4);
-          if (fade > 0 && i > 0 && !transitions[i]) afParts.push(`afade=t=in:d=${fade.toFixed(6)}`);
-          if (fade > 0 && i + 1 < options.clips.length && !transitions[i + 1]) {
-            afParts.push(`afade=t=out:st=${(seconds - fade).toFixed(6)}:d=${fade.toFixed(6)}`);
+          const targetFade = isDouyin2k ? 0.03 : 0.008;
+          const fade = Math.min(targetFade, seconds / 4);
+          if (fade > 0 && (isDouyin2k || i > 0) && !transitions[i]) {
+            afParts.push(`afade=t=in:d=${fade.toFixed(6)}`);
+          }
+          if (fade > 0 && (isDouyin2k || i + 1 < options.clips.length) && !transitions[i + 1]) {
+            afParts.push(`afade=t=out:st=${Math.max(0, seconds - fade).toFixed(6)}:d=${fade.toFixed(6)}`);
           }
         }
         if (afParts.length > 0) {
@@ -737,6 +943,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       }
 
       args.push(
+        ...(isDouyin2k ? ['-map_metadata', '0', '-movflags', '+use_metadata_tags'] : []),
         ...videoArgs,
         '-pix_fmt',
         'yuv420p',
@@ -745,7 +952,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         '-b:a',
         '192k',
         '-ar',
-        '44100',
+        String(sampleRate),
         '-ac',
         '2',
         segPath,
@@ -833,11 +1040,11 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           '-b:a',
           '192k',
           '-ar',
-          '44100',
+          String(sampleRate),
           '-ac',
           '2',
           '-movflags',
-          '+faststart',
+          isDouyin2k ? '+use_metadata_tags+faststart' : '+faststart',
           stitchedVideoPath,
         );
         await encode(xfadeArgs);
@@ -855,20 +1062,45 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         .join('\n');
       await writeFile(concatListPath, concatContent, 'utf8');
 
-      await encode([
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatListPath,
-        '-c',
-        'copy',
-        '-movflags',
-        '+faststart',
-        stitchedVideoPath,
-      ]);
+      // FFmpeg's concat demuxer does not expose input clip global metadata; map metadata from clip 0 explicitly.
+      const concatArgs = isDouyin2k && normalizedPaths.length > 0
+        ? [
+            '-y',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            concatListPath,
+            '-i',
+            normalizedPaths[0],
+            '-map',
+            '0:v:0',
+            '-map',
+            '0:a:0',
+            '-map_metadata',
+            '1',
+            '-c',
+            'copy',
+            '-movflags',
+            '+use_metadata_tags+faststart',
+            stitchedVideoPath,
+          ]
+        : [
+            '-y',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            concatListPath,
+            '-c',
+            'copy',
+            '-movflags',
+            '+faststart',
+            stitchedVideoPath,
+          ];
+      await encode(concatArgs);
     }
 
     const audioTracks = (options.audioTracks ?? []).filter(
@@ -910,7 +1142,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         const label = `[a${inputIndex}]`;
 
         const chain: string[] = [
-          'aformat=sample_rates=44100:channel_layouts=stereo',
+          `aformat=sample_rates=${sampleRate}:channel_layouts=stereo`,
         ];
         const hasTrimStart = track.trimStartSec !== undefined && track.trimStartSec > 0;
         const hasTrimDur = track.durationSec !== undefined && track.durationSec > 0;
@@ -949,17 +1181,35 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         '-b:a',
         '192k',
         '-ar',
-        '44100',
+        String(sampleRate),
         '-ac',
         '2',
         '-shortest',
         '-movflags',
-        '+faststart',
+        isDouyin2k ? '+use_metadata_tags+faststart' : '+faststart',
         mixedPath,
       );
 
       await encode(mixArgs);
       currentVideoPath = mixedPath;
+    }
+
+    let loudnessMeasurement: LoudnessMeasurement | null = null;
+    if (isDouyin2k) {
+      options.signal?.throwIfAborted();
+      options.onProgress?.(82);
+      const calibratedPath = path.join(tempDir, 'douyin-master-48k.mp4');
+      loudnessMeasurement = await calibrateDouyinTwoPassLinear(
+        ffmpeg,
+        tempDir,
+        currentVideoPath,
+        calibratedPath,
+        options.signal,
+        -9.5,
+      );
+      if (existsSync(calibratedPath)) {
+        currentVideoPath = calibratedPath;
+      }
     }
 
     options.signal?.throwIfAborted();
@@ -972,7 +1222,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       }
       const subPath = path.join(tempDir, 'subtitled.mp4');
       if (options.burnSubtitles) {
-        await burnSubtitleVideo(ffmpeg, tempDir, currentVideoPath, subPath, resolvedSrt, width, height, videoArgs, options.signal);
+        await burnSubtitleVideo(ffmpeg, tempDir, currentVideoPath, subPath, resolvedSrt, width, height, videoArgs, options.signal, masteringProfile);
         currentVideoPath = subPath;
       } else {
         try {
@@ -988,6 +1238,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
             '0:a:0',
             '-map',
             '1:0',
+            ...(isDouyin2k ? ['-map_metadata', '0'] : []),
             '-c:v',
             'copy',
             '-c:a',
@@ -997,7 +1248,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
             '-metadata:s:s:0',
             'language=zho',
             '-movflags',
-            '+faststart',
+            isDouyin2k ? '+use_metadata_tags+faststart' : '+faststart',
             subPath,
           ]);
           currentVideoPath = subPath;
@@ -1017,10 +1268,11 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       currentVideoPath,
       '-map',
       '0',
+      ...(isDouyin2k ? ['-map_metadata', '0'] : []),
       '-c',
       'copy',
       '-movflags',
-      '+faststart',
+      isDouyin2k ? '+use_metadata_tags+faststart' : '+faststart',
       stagedMovie,
     ]);
 
@@ -1055,6 +1307,14 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       height: finalProbe.height || height,
       sizeBytes: finalProbe.sizeBytes ?? 0,
       hasAudio: finalProbe.hasAudio,
+      audioSampleRate: sampleRate,
+      ...(loudnessMeasurement
+        ? {
+            integratedLufs: loudnessMeasurement.integratedLufs,
+            truePeakDbtp: loudnessMeasurement.truePeakDbtp,
+            lraLu: loudnessMeasurement.lraLu,
+          }
+        : {}),
     };
   } finally {
     await rm(tempDir, { recursive: true, force: true });

@@ -67,6 +67,8 @@ import {
   ffmpegMedia,
   type MediaProbeResult,
 } from '../media/ffmpeg.ts';
+import { generateVideoQaSidecars } from '../media/qa-sidecars.ts';
+import { isLocalH3ModelId } from '../../shared/h3-2k.ts';
 import { enrichAssetRefsWithDimensions } from '../media/image-dimensions.ts';
 import { assertValidMediaInputs, type MediaInputCheckItem } from '../media/validate-media.ts';
 import {
@@ -212,6 +214,7 @@ export interface ProviderGatewayLike extends AudioModelSource {
     mode?: string;
     nodeMode?: string;
     seed?: number;
+    extraParams?: Record<string, unknown>;
     idempotencyKey?: string;
     queueTicket?: number;
     queueMaxConcurrency?: number;
@@ -223,6 +226,12 @@ export interface ProviderGatewayLike extends AudioModelSource {
     model: string;
     providerId?: string;
     costUsd?: number;
+    meta?: {
+      workflowCode?: string;
+      frames?: number;
+      outWidth?: number;
+      outHeight?: number;
+    };
   }>;
 
   generateAudio(input: {
@@ -1318,14 +1327,18 @@ export class WorkflowExecutor {
       materials.map((m) => [m.id, m]),
     );
 
-    if (lock.stylePrompt?.trim()) {
-      promptSnippets.push(lock.stylePrompt.trim());
-    }
-    if (lock.styleId && materialById.get(lock.styleId)?.promptSnippet) {
-      promptSnippets.push(materialById.get(lock.styleId)!.promptSnippet);
-    }
-    if (lock.paletteId && materialById.get(lock.paletteId)?.promptSnippet) {
-      promptSnippets.push(materialById.get(lock.paletteId)!.promptSnippet);
+    const injectPromptText = lock.injectPromptText !== false;
+
+    if (injectPromptText) {
+      if (lock.stylePrompt?.trim()) {
+        promptSnippets.push(lock.stylePrompt.trim());
+      }
+      if (lock.styleId && materialById.get(lock.styleId)?.promptSnippet) {
+        promptSnippets.push(materialById.get(lock.styleId)!.promptSnippet);
+      }
+      if (lock.paletteId && materialById.get(lock.paletteId)?.promptSnippet) {
+        promptSnippets.push(materialById.get(lock.paletteId)!.promptSnippet);
+      }
     }
 
     const entitiesById = new Map(
@@ -1336,7 +1349,7 @@ export class WorkflowExecutor {
     for (const charId of lock.characterIds ?? []) {
       const entity = entitiesById.get(charId);
       if (entity) {
-        if (entity.visualPrompt?.trim()) {
+        if (injectPromptText && entity.visualPrompt?.trim()) {
           promptSnippets.push(`${entity.name}: ${entity.visualPrompt.trim()}`);
         }
         await pushAssetPath(entity.refAssetPath, entity.name);
@@ -1356,7 +1369,7 @@ export class WorkflowExecutor {
       }
 
       const mat = materialById.get(charId);
-      if (mat?.promptSnippet) {
+      if (injectPromptText && mat?.promptSnippet) {
         promptSnippets.push(mat.promptSnippet);
       }
     }
@@ -1783,9 +1796,14 @@ export class WorkflowExecutor {
       if (!pathMeta.has(abs)) pathMeta.set(abs, meta);
     }
     const directImagePaths = allDirectImages.map(img => img.path);
-    const mergedRefPaths = new Set(node.type === 'image'
-      ? [...directImagePaths, ...consistency.refImagePaths]
-      : [...consistency.refImagePaths, ...handleRefImages.map(img => img.path), ...directImagePaths]);
+    const lockOrderAfterDirect = canvas.consistencyLock?.videoImageOrder === 'refs-after-direct';
+    const mergedRefPaths = new Set(
+      node.type === 'image'
+        ? [...directImagePaths, ...consistency.refImagePaths]
+        : lockOrderAfterDirect
+          ? [...handleRefImages.map(img => img.path), ...directImagePaths, ...consistency.refImagePaths]
+          : [...consistency.refImagePaths, ...handleRefImages.map(img => img.path), ...directImagePaths],
+    );
 
     return {
       promptParts: [...promptParts, ...consistency.promptSnippets],
@@ -2396,6 +2414,7 @@ export class WorkflowExecutor {
     this.activeNodeJobs.set(nodeExecKey, jobId);
     let videoOrder: VideoOrder | undefined;
     let videoMetadataSource: NodeTake['outputMetadataSource'];
+    let videoQaAudit: NodeTake['qaAudit'];
     const setVideoOrder = (order: VideoOrder) => {
       videoOrder = order;
       return this.recordVideoOrder(project.id, order);
@@ -2963,7 +2982,10 @@ export class WorkflowExecutor {
             firstFramePath,
             lastFramePath,
             referenceImagePaths:
-              isTextToVideo || isLipsync || isUpscale || isExtend
+              isTextToVideo ||
+              isLipsync ||
+              isUpscale ||
+              (isExtend && !(requestedModel?.toLowerCase().includes('minimax-h3') || effectiveNode.data.h3Workflow === '08'))
                 ? []
                 : upstream.referenceImagePaths,
             videoPath: usesVideoInput ? upstreamVideoPath : undefined,
@@ -2971,6 +2993,18 @@ export class WorkflowExecutor {
             mode: validationContext.mode,
             nodeMode: modeLower,
             seed: batchSeed,
+            extraParams: {
+              ...(effectiveNode.data.h3Workflow ? { h3Workflow: effectiveNode.data.h3Workflow } : {}),
+              ...(effectiveNode.data.h3Frames !== undefined ? { h3Frames: effectiveNode.data.h3Frames } : {}),
+              ...(effectiveNode.data.h3GuideFrameIdx !== undefined ? { h3GuideFrameIdx: effectiveNode.data.h3GuideFrameIdx } : {}),
+              ...(effectiveNode.data.h3GuideRef ? { h3GuideRef: effectiveNode.data.h3GuideRef } : {}),
+              ...(effectiveNode.data.h3UseContextWindows !== undefined ? { h3UseContextWindows: effectiveNode.data.h3UseContextWindows } : {}),
+              ...(effectiveNode.data.h3Crf !== undefined ? { h3Crf: effectiveNode.data.h3Crf } : {}),
+              ...(effectiveNode.data.h3Steps !== undefined ? { h3Steps: effectiveNode.data.h3Steps } : {}),
+              ...(effectiveNode.data.h3TailFrames !== undefined ? { h3TailFrames: effectiveNode.data.h3TailFrames } : {}),
+              ...(effectiveNode.data.h3SkipRedlineGate !== undefined ? { h3SkipRedlineGate: effectiveNode.data.h3SkipRedlineGate } : {}),
+              blockId: effectiveNode.id,
+            },
             idempotencyKey: batchCount > 1 ? `${executionIdempotencyKey}-b${batchIdx}` : executionIdempotencyKey,
             queueTicket: sharedQueueTicket,
             queueMaxConcurrency: options.queueMaxConcurrency,
@@ -3004,6 +3038,29 @@ export class WorkflowExecutor {
           const batchRefs = savedVideo.outputAssets;
           savedRefs.push(...batchRefs);
 
+          let batchQaAudit: NodeTake['qaAudit'];
+          if (
+            batchRefs.length > 0 &&
+            (res.meta?.workflowCode || isLocalH3ModelId(usedModel) || usedProviderId === 'local-minimax-h3')
+          ) {
+            try {
+              const primaryAbs = await this.store.resolveAssetAbsolutePath(project.id, batchRefs[0].relativePath);
+              batchQaAudit = await generateVideoQaSidecars({
+                projectRootDir: project.rootDir,
+                videoAbsPath: primaryAbs,
+                stem: path.parse(batchRefs[0].relativePath).name || `${nodeId}-b${batchIdx + 1}`,
+                workflowCode: res.meta?.workflowCode,
+                frames: res.meta?.frames,
+                signal: controller.signal,
+              });
+            } catch {
+              /* QA sidecars are best-effort */
+            }
+          }
+          if (batchIdx === batchCount - 1) {
+            videoQaAudit = batchQaAudit;
+          }
+
           if (batchIdx < batchCount - 1 && videoOrder) {
             // Commit paid items before starting the next one so a later timeout
             // leaves exactly one recoverable order and no lost takes.
@@ -3034,6 +3091,7 @@ export class WorkflowExecutor {
               prompt: combinedPrompt,
               costUsd: res.costUsd ?? (usedModel ? computeEstimatedCostUsd(usedModel, { durationSec }) : 0),
               outputAssets: batchRefs,
+              ...(batchQaAudit ? { qaAudit: batchQaAudit } : {}),
             });
           }
         }
@@ -3202,6 +3260,7 @@ export class WorkflowExecutor {
           burnSubtitles: effectiveNode.data.burnSubtitles,
           keepClipAudio: effectiveNode.data.keepClipAudio,
           smoothClipAudio: adaptation,
+          masteringProfile: settings.masteringProfile,
         });
 
         // A shutdown or an external signal can still abort during the final mux.
@@ -3296,6 +3355,9 @@ export class WorkflowExecutor {
           : {}),
         ...(updatePatch.outputAssets
           ? { outputAssets: updatePatch.outputAssets }
+          : {}),
+        ...(effectiveNode.type === 'video' && videoQaAudit
+          ? { qaAudit: videoQaAudit }
           : {}),
       };
       const nextTakes = [...(latestNode.data.takeHistory ?? []), ...extraTakes, take];

@@ -92,6 +92,7 @@ function computeExportSignature(t: EditorTimelineState): string {
     fps: t.fps,
     keepClipAudio: t.keepClipAudio,
     burnSubtitles: t.burnSubtitles,
+    masteringProfile: t.masteringProfile,
     clips: t.clips.map((c) => ({
       id: c.id,
       track: c.track,
@@ -849,6 +850,7 @@ export const VideoEditorWorkbench: React.FC<VideoEditorWorkbenchProps> = ({ node
         fps: timeline.fps,
         keepClipAudio: timeline.keepClipAudio,
         burnSubtitles: exportTimeline.burnSubtitles,
+        masteringProfile: timeline.masteringProfile,
         silentToast: true,
       });
 

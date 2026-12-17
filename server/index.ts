@@ -1762,8 +1762,9 @@ export async function createServer(
       burnSubtitles?: boolean;
       timeline?: EditorTimelineState;
       keepClipAudio?: boolean;
-      resolution?: '720p' | '1080p';
+      resolution?: '720p' | '1080p' | '2k';
       fps?: number;
+      masteringProfile?: import('../shared/types.ts').MasteringProfile;
     };
 
     const stitchCtx = extractRequestTrackingContext(c.req.raw);
@@ -2034,7 +2035,9 @@ export async function createServer(
       );
 
       const effectiveAspectRatio = timeline?.aspectRatio ?? body.aspectRatio ?? editorSettings?.aspectRatio ?? project.aspectRatio;
-      const effectiveResolution = timeline?.resolution ?? body.resolution;
+      const effectiveMastering = timeline?.masteringProfile ?? body.masteringProfile ?? editorSettings?.masteringProfile;
+      const effectiveResolution =
+        timeline?.resolution ?? body.resolution ?? (effectiveMastering === 'douyin-2k-48k' ? '2k' : undefined);
       const dims = timeline || effectiveResolution
         ? editorDimensions(effectiveAspectRatio, effectiveResolution ?? '720p')
         : editorSettings && effectiveAspectRatio === editorSettings.aspectRatio
@@ -2090,6 +2093,7 @@ export async function createServer(
           subtitlesSrt: resolvedSrt,
           burnSubtitles: body.burnSubtitles,
           subtitles: subtitleCues,
+          masteringProfile: effectiveMastering,
         });
         if (signal.aborted) {
           if (newVideo && stitched.outputPath === absOutputPath) await rm(absOutputPath, { force: true });
@@ -2745,7 +2749,7 @@ export async function createServer(
   api.post('/local-h3/connect', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       baseUrl?: string;
-      engine?: 'freevideo' | 'comfyui' | 'sglang' | 'h3c';
+      engine?: 'freevideo' | 'comfyui' | 'comfyui-h3-2k' | 'sglang' | 'h3c';
     };
     const report = await runLocalH3Doctor(REPO_ROOT, { refresh: true });
     const engine =
@@ -2764,10 +2768,10 @@ export async function createServer(
     const provider = await providers.upsertProvider({
       id: 'local-minimax-h3',
       kind: 'local-video',
-      name: 'Local MiniMax H3 (Free)',
+      name: engine === 'comfyui-h3-2k' ? 'Colab G4 MiniMax H3 (True 2K)' : 'Local MiniMax H3 (Free)',
       enabled: true,
       baseUrl,
-      defaultVideoModel: 'local/minimax-h3-fl2va',
+      defaultVideoModel: engine === 'comfyui-h3-2k' ? 'local/minimax-h3-ref2va' : 'local/minimax-h3-fl2va',
       defaultImageModel: 'local/minimax-h3-image',
       notes: `engine=${engine}`,
     });

@@ -556,6 +556,9 @@ export function normalizeVideoMode(
     modelLower.includes('reference-to-video') ||
     modelLower.includes('ref2v')
   ) {
+    if (explicitMode === 'video-extend' && modelLower.includes('ref2va')) {
+      return 'video-extend';
+    }
     return explicitMode === 'image-to-video' && modelSupportsI2V
       ? 'image-to-video'
       : 'reference-to-video';

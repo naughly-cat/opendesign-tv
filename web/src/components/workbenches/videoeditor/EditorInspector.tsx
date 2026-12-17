@@ -1248,6 +1248,24 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
           </summary>
           <div className="otv-ve-disclosure-body">
             <div className="otv-ve-field">
+              <span className="otv-ve-label">{isZh ? '输出分辨率' : 'Resolution'}</span>
+              <div className="otv-ve-pill-grid is-cols-3">
+                {(['720p', '1080p', '2k'] as const).map((resVal) => (
+                  <Button
+                    key={resVal}
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="otv-editor-toggle"
+                    aria-pressed={timeline.resolution === resVal}
+                    onClick={() => onChangeTimeline({ ...timeline, resolution: resVal }, true)}
+                  >
+                    {resVal.toUpperCase()}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <div className="otv-ve-field">
               <span className="otv-ve-label">{isZh ? '输出帧率 (FPS)' : 'Output FPS'}</span>
               <div className="otv-ve-pill-grid is-cols-3">
                 {[24, 30, 60].map((fpsVal) => (
@@ -1263,6 +1281,41 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                     {fpsVal} fps
                   </Button>
                 ))}
+              </div>
+            </div>
+            <div className="otv-ve-field">
+              <span className="otv-ve-label">{isZh ? '母带封装规范' : 'Mastering Profile'}</span>
+              <div className="otv-ve-pill-grid is-cols-2">
+                {(
+                  [
+                    { id: 'standard', zh: '标准封装', en: 'Standard' },
+                    { id: 'douyin-2k-48k', zh: '抖音真2K 48kHz', en: 'Douyin 2K 48kHz' },
+                  ] as const
+                ).map((item) => {
+                  const active = (timeline.masteringProfile ?? 'standard') === item.id;
+                  return (
+                    <Button
+                      key={item.id}
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="otv-editor-toggle"
+                      aria-pressed={active}
+                      onClick={() =>
+                        onChangeTimeline(
+                          {
+                            ...timeline,
+                            masteringProfile: item.id,
+                            ...(item.id === 'douyin-2k-48k' ? { resolution: '2k', fps: 24 } : {}),
+                          },
+                          true,
+                        )
+                      }
+                    >
+                      {isZh ? item.zh : item.en}
+                    </Button>
+                  );
+                })}
               </div>
             </div>
           </div>

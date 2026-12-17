@@ -3754,6 +3754,7 @@ const StandardNodeParamDock: React.FC<NodeParamDockProps> = ({
                           upscaler={upscaler}
                           takeSpecsContent={takeSpecsNode}
                           allowedDurations={allowedDurations}
+                          projectId={activeProjectId ?? undefined}
                           onUpdateNode={(patch) => updateNode(node.id, patch)}
                           onSelectAspectRatio={(nextAspect) => {
                             const reconciled = reconcileDockParams(

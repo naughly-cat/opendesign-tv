@@ -1,11 +1,30 @@
 import React, { useMemo, useState } from 'react';
+import RiAlertLine from 'open-design-ui/icons/alert-line';
 import RiInformationLine from 'open-design-ui/icons/information-line';
+import RiShieldCheckLine from 'open-design-ui/icons/shield-check-line';
 import { Button } from 'open-design-ui/button';
 import { cn } from 'open-design-ui/cn';
 import { Slider } from 'open-design-ui/slider';
+import {
+  auditH3PromptRedlines,
+  durationSecToH3Frames,
+  isLocalH3ModelId,
+  type H3WorkflowCode,
+} from '@shared/h3-2k';
 import { getModelPresentation } from '@shared/model-presentation';
 import type { AspectRatio, CanvasNode, ModelDescriptor, NodeTake } from '@shared/types';
+import { api } from '@/api/client';
 import { RatioGlyph } from './RatioGlyph';
+
+const H3_WF_OPTIONS: ReadonlyArray<{ code: H3WorkflowCode; labelZh: string; labelEn: string }> = [
+  { code: 'auto', labelZh: '自动', labelEn: 'Auto' },
+  { code: '06c', labelZh: '06c 8s', labelEn: '06c 8s' },
+  { code: '06b', labelZh: '06b 10s', labelEn: '06b 10s' },
+  { code: '06', labelZh: '06 15s', labelEn: '06 15s' },
+  { code: '07', labelZh: '07 锚点', labelEn: '07 Guide' },
+  { code: '08', labelZh: '08 续拍', labelEn: '08 Extend' },
+  { code: '03', labelZh: '03 首尾帧', labelEn: '03 FL2VA' },
+];
 
 const IMAGE_RATIO_ORDER: ReadonlyArray<string> = [
   '1:1',
@@ -74,6 +93,7 @@ interface SharedSpecProps {
 
 export interface VideoSpecPopoverProps extends SharedSpecProps {
   allowedDurations: number[];
+  projectId?: string;
 }
 
 export const VideoSpecPopoverContent: React.FC<VideoSpecPopoverProps> = ({
@@ -94,6 +114,7 @@ export const VideoSpecPopoverContent: React.FC<VideoSpecPopoverProps> = ({
   upscaler,
   takeSpecsContent,
   allowedDurations,
+  projectId,
   onUpdateNode,
   onSelectAspectRatio,
 }) => {
@@ -117,6 +138,22 @@ export const VideoSpecPopoverContent: React.FC<VideoSpecPopoverProps> = ({
   const audioCap = effectiveModel ? getModelPresentation(effectiveModel).audioCapability : 'toggle';
   const effectiveAudioOn = audioCap === 'always-on' ? true : audioCap === 'unsupported' ? false : Boolean(node.data.generateAudio);
   const batchCount = Math.max(1, Math.min(4, Math.round(node.data.batchCount ?? 1)));
+  const isLocalH3 =
+    effectiveModel?.providerKind === 'local-video' ||
+    isLocalH3ModelId(effectiveModel?.id ?? node.data.model);
+  const activeH3Wf: H3WorkflowCode = node.data.h3Workflow ?? 'auto';
+  const h3SnappedFrames = useMemo(
+    () =>
+      node.data.h3Frames && node.data.h3Frames > 0
+        ? node.data.h3Frames
+        : durationSecToH3Frames(activeDur, activeH3Wf === '05'),
+    [node.data.h3Frames, activeDur, activeH3Wf],
+  );
+  const h3RedlineIssues = useMemo(
+    () => (isLocalH3 && node.data.prompt?.trim() ? auditH3PromptRedlines(node.data.prompt) : []),
+    [isLocalH3, node.data.prompt],
+  );
+  const activeQaAudit = takes[currentTake]?.qaAudit;
 
   return (
     <div className="otv-spec-panel">
@@ -339,6 +376,173 @@ export const VideoSpecPopoverContent: React.FC<VideoSpecPopoverProps> = ({
               ))}
             </div>
           </div>
+
+          {isLocalH3 && (
+            <>
+              <div className="otv-spec-section" data-testid="h3-2k-workflow-section">
+                <div className="otv-spec-label-row">
+                  <span className="otv-spec-label">
+                    {isZh ? 'G4 真2K H3 工作流' : 'G4 True-2K H3 Workflow'}
+                  </span>
+                  <span className="otv-spec-readout">
+                    {h3SnappedFrames}f ({(h3SnappedFrames / 24).toFixed(2)}s)
+                  </span>
+                </div>
+                <div className="otv-seg-row otv-seg-row-wrap">
+                  {H3_WF_OPTIONS.map((opt) => (
+                    <Button
+                      key={opt.code}
+                      type="button"
+                      variant="plain"
+                      className={cn('otv-chip otv-seg-btn', activeH3Wf === opt.code && 'active')}
+                      data-active={activeH3Wf === opt.code ? 'true' : undefined}
+                      onClick={() => onUpdateNode({ h3Workflow: opt.code })}
+                    >
+                      {isZh ? opt.labelZh : opt.labelEn}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              {activeH3Wf === '07' && (
+                <div className="otv-spec-section" data-testid="h3-addguide-section">
+                  <div className="otv-spec-label-row">
+                    <span className="otv-spec-label">
+                      {isZh ? 'AddGuide 锚点帧 (frame_idx)' : 'AddGuide Frame Index'}
+                    </span>
+                    <input
+                      type="number"
+                      className="otv-input otv-h3-frame-input"
+                      value={node.data.h3GuideFrameIdx ?? -1}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (raw === '' || raw === '-') return;
+                        const num = Number(raw);
+                        if (Number.isFinite(num)) {
+                          onUpdateNode({ h3GuideFrameIdx: Math.trunc(num) });
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="otv-seg-row">
+                    {(['last', '1', '2', '3', '4'] as const).map((slot) => {
+                      const active = (node.data.h3GuideRef ?? 'last') === slot;
+                      return (
+                        <Button
+                          key={slot}
+                          type="button"
+                          variant="plain"
+                          className={cn('otv-chip otv-seg-btn', active && 'active')}
+                          data-active={active ? 'true' : undefined}
+                          onClick={() => onUpdateNode({ h3GuideRef: slot })}
+                        >
+                          {slot === 'last' ? (isZh ? '末图' : 'Last') : `#${slot}`}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="otv-spec-section">
+                <div className="otv-spec-label-row">
+                  <span className="otv-spec-label">
+                    {isZh ? 'ContextWindows 显存保护' : 'ContextWindows OOM Guard'}
+                  </span>
+                  <div className="otv-seg-row">
+                    <Button
+                      type="button"
+                      variant="plain"
+                      className="otv-seg-btn"
+                      data-active={!node.data.h3UseContextWindows ? 'true' : undefined}
+                      onClick={() => onUpdateNode({ h3UseContextWindows: false })}
+                    >
+                      {isZh ? '关闭' : 'Off'}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="plain"
+                      className="otv-seg-btn"
+                      data-active={Boolean(node.data.h3UseContextWindows) ? 'true' : undefined}
+                      onClick={() => onUpdateNode({ h3UseContextWindows: true })}
+                    >
+                      {isZh ? '开启' : 'On'}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {node.data.prompt?.trim() && (
+                <div
+                  className={cn(
+                    'otv-h3-redline-box',
+                    h3RedlineIssues.length > 0 ? 'otv-h3-redline-warn' : 'otv-h3-redline-ok',
+                  )}
+                  data-testid="h3-redline-status"
+                >
+                  {h3RedlineIssues.length === 0 ? (
+                    <div className="otv-h3-redline-head">
+                      <RiShieldCheckLine size={13} aria-hidden="true" />
+                      <span>
+                        {isZh
+                          ? 'H3 v4 红线检查通过（无粉红大象词 / 无非台词中文泄漏）'
+                          : 'H3 v4 redline check passed'}
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="otv-h3-redline-head">
+                        <RiAlertLine size={13} aria-hidden="true" />
+                        <span>
+                          {isZh
+                            ? `检测到 ${h3RedlineIssues.length} 项 H3 v4 红线风险`
+                            : `${h3RedlineIssues.length} H3 v4 redline issue(s)`}
+                        </span>
+                      </div>
+                      <ul className="otv-h3-redline-list">
+                        {h3RedlineIssues.map((issue) => (
+                          <li key={issue.code}>{isZh ? issue.messageZh : issue.message}</li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeQaAudit && (
+                <div className="otv-spec-section" data-testid="h3-qa-sidecar">
+                  <div className="otv-spec-label-row">
+                    <span className="otv-spec-label">{isZh ? '成片 QA 巡检侧车' : 'Take QA Sidecars'}</span>
+                    <span className="otv-spec-readout">
+                      {[
+                        activeQaAudit.workflowCode ? `wf=${activeQaAudit.workflowCode}` : null,
+                        activeQaAudit.frames ? `${activeQaAudit.frames}f` : null,
+                        activeQaAudit.audioSampleRate ? `${Math.round(activeQaAudit.audioSampleRate / 1000)}kHz` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </div>
+                  {projectId && activeQaAudit.filmstripPath && (
+                    <img
+                      className="otv-h3-qa-strip"
+                      src={api.getAssetFileUrl(projectId, activeQaAudit.filmstripPath)}
+                      alt={isZh ? '10帧巡检胶片条' : '10-frame QA filmstrip'}
+                      loading="lazy"
+                    />
+                  )}
+                  {projectId && activeQaAudit.audioWavPath && (
+                    <audio
+                      className="otv-h3-qa-audio"
+                      controls
+                      preload="none"
+                      src={api.getAssetFileUrl(projectId, activeQaAudit.audioWavPath)}
+                    />
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </>
       )}
     </div>

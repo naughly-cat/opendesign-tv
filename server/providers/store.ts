@@ -305,6 +305,12 @@ export interface MediaGenerationResult {
   predictionId?: string;
   estimatedCostUsd: number;
   outputs: MediaAssetBuffer[];
+  meta?: {
+    workflowCode?: string;
+    frames?: number;
+    outWidth?: number;
+    outHeight?: number;
+  };
 }
 
 export { MissingProviderCredentialsError };
@@ -2989,9 +2995,13 @@ export class ProviderService {
         apiKey: provider.apiKey,
         notes: provider.notes,
         model: model.id,
+        mode: req.mode,
         prompt: req.prompt,
+        negativePrompt: req.negativePrompt,
         aspectRatio: req.aspectRatio,
         resolution: req.resolution,
+        referenceImages: req.referenceImages,
+        seed: typeof req.extraParams?.seed === 'number' ? req.extraParams.seed : undefined,
         signal: req.signal,
         onProgress: req.onProgress,
       });
@@ -3002,6 +3012,7 @@ export class ProviderService {
         predictionId: res.predictionId,
         estimatedCostUsd: 0,
         outputs,
+        ...(res.meta ? { meta: res.meta } : {}),
       };
     }
 
@@ -3201,14 +3212,17 @@ export class ProviderService {
         apiKey: provider.apiKey,
         notes: provider.notes,
         model: model.id,
+        mode: videoMode,
         prompt: req.prompt,
         image,
         lastImage: req.lastImage,
         referenceImages: req.referenceImages,
+        video: req.video,
         duration: req.duration,
         resolution: req.resolution,
         aspectRatio: req.aspectRatio,
         seed: typeof req.extraParams?.seed === 'number' ? req.extraParams.seed : undefined,
+        extraParams: req.extraParams,
         signal: req.signal,
         onProgress: req.onProgress,
       });
@@ -3219,6 +3233,7 @@ export class ProviderService {
         predictionId: res.predictionId,
         estimatedCostUsd: 0,
         outputs,
+        ...(res.meta ? { meta: res.meta } : {}),
       };
     }
 
@@ -3689,6 +3704,7 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
         model: res.modelId,
         providerId: res.providerId,
         costUsd: res.estimatedCostUsd,
+        ...(res.meta ? { meta: res.meta } : {}),
       };
     },
 
@@ -3732,6 +3748,7 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
       mode?: string;
       nodeMode?: string;
       seed?: number;
+      extraParams?: Record<string, unknown>;
       idempotencyKey?: string;
       queueTicket?: number;
       queueMaxConcurrency?: number;
@@ -3779,6 +3796,7 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
         aspectRatio: input.aspectRatio,
         generateAudio: input.generateAudio,
         extraParams: {
+          ...(input.extraParams ?? {}),
           ...(input.negativePrompt ? { negative_prompt: input.negativePrompt } : {}),
           ...(input.seed !== undefined ? { seed: input.seed } : {}),
         },
@@ -3798,6 +3816,7 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
         model: res.modelId,
         providerId: res.providerId,
         costUsd: res.estimatedCostUsd,
+        ...(res.meta ? { meta: res.meta } : {}),
       };
     },
 
