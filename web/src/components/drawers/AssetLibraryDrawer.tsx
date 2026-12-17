@@ -6,6 +6,7 @@ import RiFileTextLine from 'open-design-ui/icons/file-text-line';
 import RiFilmLine from 'open-design-ui/icons/film-line';
 import RiFolderAddLine from 'open-design-ui/icons/folder-add-line';
 import RiFolderLine from 'open-design-ui/icons/folder-line';
+import RiFolderTransferLine from 'open-design-ui/icons/folder-transfer-line';
 import RiImageLine from 'open-design-ui/icons/image-line';
 import RiLoader4Line from 'open-design-ui/icons/loader-4-line';
 import RiMultiImageLine from 'open-design-ui/icons/multi-image-line';
@@ -14,6 +15,7 @@ import RiSearchLine from 'open-design-ui/icons/search-line';
 import RiUpload2Line from 'open-design-ui/icons/upload-2-line';
 import { ModelAssetIcon } from '@/components/common/ToolIcons';
 import { Button } from 'open-design-ui/button';
+import { IconButton } from 'open-design-ui/icon-button';
 import { cn } from 'open-design-ui/cn';
 import { Tabs, TabsIndicator, TabsList, TabsTrigger } from 'open-design-ui/tabs';
 import {
@@ -33,6 +35,7 @@ import { api } from '@/api/client';
 import { useAppStore } from '@/store/useAppStore';
 import { trackUiClick } from '@/tracking/tracert';
 import { OPENTV_ASSET_MIME } from '@/utils/canvasDrop';
+import { AssetFolderMoveDialog } from '../home/AssetFolderMoveDialog';
 import { FloatingDrawerShell } from './FloatingDrawerShell';
 
 type AssetDrawerTab = 'local' | 'history' | 'team' | 'upload';
@@ -75,6 +78,7 @@ export const AssetLibraryDrawer: React.FC = () => {
   const [scope, setScope] = useState<'project' | 'all'>('project');
   const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video' | 'audio' | 'script' | 'model3d'>('all');
   const [folderFilter, setFolderFilter] = useState<string>('__all__');
+  const [moveTarget, setMoveTarget] = useState<{ assetKey: string; name: string; folderId: string | null } | null>(null);
   const [query, setQuery] = useState('');
   const [uploading, setUploading] = useState(false);
 
@@ -460,9 +464,12 @@ export const AssetLibraryDrawer: React.FC = () => {
           {filtered.map((asset) => {
             const src = api.getAssetFileUrl(asset.projectId, asset);
             const category = asset.kind === 'model3d' ? asset.kind : (asset.category ?? asset.kind);
+            const assetKey = makeAssetFolderKey(asset.projectId, asset.relativePath);
+            const assignedFolderId = assetFolderAssignments[assetKey] ?? null;
+            const assignedFolder = assignedFolderId ? assetFolders.find((f) => f.id === assignedFolderId) : undefined;
             return (
               <div
-                key={`${asset.projectId}:${asset.relativePath}`}
+                key={assetKey}
                 className="otv-asset-tile"
                 draggable
                 onDragStart={(e) => {
@@ -470,7 +477,11 @@ export const AssetLibraryDrawer: React.FC = () => {
                   e.dataTransfer.effectAllowed = 'copy';
                 }}
                 onClick={() => void spawnAssetNode(asset)}
-                title={isZh ? '点击或拖拽到画布' : 'Click or drag onto canvas'}
+                title={
+                  assignedFolder
+                    ? `${assignedFolder.name} · ${isZh ? '点击或拖拽到画布' : 'Click or drag onto canvas'}`
+                    : isZh ? '点击或拖拽到画布' : 'Click or drag onto canvas'
+                }
               >
                 <div className="otv-asset-thumb">
                   {asset.kind === 'image' && <MediaThumbnail src={src} alt={asset.name} />}
@@ -499,7 +510,23 @@ export const AssetLibraryDrawer: React.FC = () => {
                   </span>
                 </div>
                 <div className="otv-asset-footer">
-                  <span className="otv-asset-name">{asset.name}</span>
+                  <span className="otv-asset-name" style={{ flex: 1, minWidth: 0 }}>{asset.name}</span>
+                  <IconButton
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    title={assignedFolder ? `${assignedFolder.name} · ${isZh ? '更改文件夹' : 'Move folder'}` : isZh ? '归类到文件夹' : 'File to folder'}
+                    aria-label={isZh ? '归类到文件夹' : 'File to folder'}
+                    icon={<RiFolderTransferLine size={12} aria-hidden="true" />}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMoveTarget({
+                        assetKey,
+                        name: asset.name,
+                        folderId: assignedFolder?.id ?? null,
+                      });
+                    }}
+                  />
                   <RiAddLine size={12} className="otv-subtle otv-menu-item-plus" aria-hidden="true" />
                 </div>
               </div>
@@ -507,6 +534,18 @@ export const AssetLibraryDrawer: React.FC = () => {
           })}
         </div>
       )}
+      <AssetFolderMoveDialog
+        open={moveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setMoveTarget(null);
+        }}
+        assetKeys={moveTarget ? [moveTarget.assetKey] : []}
+        targetLabel={moveTarget?.name}
+        currentFolderId={moveTarget?.folderId}
+        defaultParentId={
+          folderFilter !== '__all__' && folderFilter !== '__unfiled__' ? folderFilter : null
+        }
+      />
     </FloatingDrawerShell>
   );
 };

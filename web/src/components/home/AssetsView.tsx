@@ -1,5 +1,5 @@
 import { MediaThumbnail } from '@/components/common/MediaThumbnail';
-import { use, useEffect, useMemo, useState } from 'react';
+import { use, useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import {
   buildAssetFolderTree,
@@ -21,6 +21,7 @@ import RiCheckLine from 'open-design-ui/icons/check-line';
 import RiCloseLine from 'open-design-ui/icons/close-line';
 import RiDeleteBinLine from 'open-design-ui/icons/delete-bin-line';
 import RiEditLine from 'open-design-ui/icons/edit-line';
+import RiEyeLine from 'open-design-ui/icons/eye-line';
 import RiFileTextLine from 'open-design-ui/icons/file-text-line';
 import RiFilmLine from 'open-design-ui/icons/film-line';
 import RiFolderAddLine from 'open-design-ui/icons/folder-add-line';
@@ -34,6 +35,7 @@ import RiMore2Fill from 'open-design-ui/icons/more-2-fill';
 import RiMusic2Line from 'open-design-ui/icons/music-2-line';
 import RiRefreshLine from 'open-design-ui/icons/refresh-line';
 import RiSearchLine from 'open-design-ui/icons/search-line';
+import RiSparklingLine from 'open-design-ui/icons/sparkling-line';
 import RiStackLine from 'open-design-ui/icons/stack-line';
 import { ModelAssetIcon } from '@/components/common/ToolIcons';
 import { Button } from 'open-design-ui/button';
@@ -47,11 +49,17 @@ import { buildWorkspacePath } from '../../router/paths';
 import { useAppStore } from '../../store/useAppStore';
 import { useI18n } from '../../store/useI18n';
 import { LazyStyle } from '../common/LazyStyle';
+import { AssetFolderMoveDialog } from './AssetFolderMoveDialog';
 import assetsViewCss from './assets-view.css?inline';
 
 const PAGE_SIZE = 24;
 const WAVE_HEIGHTS = [12, 22, 16, 30, 20, 34, 18, 28, 14, 26, 20, 32, 16, 24, 12];
 const DRAG_ASSET_KEYS_MIME = 'application/x-opentv-asset-keys';
+
+const STARTER_PRESET_FOLDERS = {
+  zh: ['角色定妆', '场景参考', '关键帧参考', '视频片段', '配音与音效', '成片与封面'],
+  en: ['Cast Sheets', 'Scenes', 'Keyframes', 'Video Clips', 'Audio & SFX', 'Finals & Covers'],
+} as const;
 
 type FolderViewScope =
   | { kind: 'all' }
@@ -60,8 +68,14 @@ type FolderViewScope =
   | { kind: 'folder'; folderId: string };
 
 type FolderModalState =
-  | { mode: 'create'; parentId: string | null; pendingAssetKeys?: string[] }
+  | { mode: 'create'; parentId: string | null }
   | { mode: 'rename'; folder: AssetFolder };
+
+type MoveDialogState = {
+  assetKeys: string[];
+  targetLabel?: string;
+  currentFolderId?: string | null;
+};
 
 export function AssetsView() {
   const t = useI18n();
@@ -81,12 +95,17 @@ export function AssetsView() {
 
   const [scope, setScope] = useState<FolderViewScope>({ kind: 'all' });
   const [expandedFolderIds, setExpandedFolderIds] = useState<Record<string, boolean>>({});
-  const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video' | 'audio' | 'script'>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video' | 'audio' | 'script' | 'model3d'>('all');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
+
   const [batchMode, setBatchMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
+  const [draggingKeys, setDraggingKeys] = useState<string[]>([]);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [recentFolderIds, setRecentFolderIds] = useState<string[]>([]);
+  const [creatingStarterSet, setCreatingStarterSet] = useState(false);
 
   const [folderModal, setFolderModal] = useState<FolderModalState | null>(null);
   const [folderNameInput, setFolderNameInput] = useState('');
@@ -94,16 +113,24 @@ export function AssetsView() {
   const [folderModalError, setFolderModalError] = useState('');
   const [folderSaving, setFolderSaving] = useState(false);
 
+  const [moveDialog, setMoveDialog] = useState<MoveDialogState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AssetFolder | null>(null);
   const [deletingFolder, setDeletingFolder] = useState(false);
 
-  const [preview] = useState(() => Dialog.createHandle<AssetItem>());
+  const [previewAsset, setPreviewAsset] = useState<AssetItem | null>(null);
   const portal = use(PortalContainer);
+  const hoverExpandTimerRef = useRef<{ folderId: string; timer: ReturnType<typeof setTimeout> } | null>(null);
 
   useEffect(() => {
     void refreshAllAssets();
     void refreshAssetFolders();
   }, [refreshAllAssets, refreshAssetFolders]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverExpandTimerRef.current) clearTimeout(hoverExpandTimerRef.current.timer);
+    };
+  }, []);
 
   const visibleAssets = useMemo(() => {
     return allAssets.filter((a) => {
@@ -216,6 +243,7 @@ export function AssetsView() {
       video: scopedAssets.filter((a) => a.kind === 'video').length,
       audio: scopedAssets.filter((a) => a.kind === 'audio').length,
       script: scopedAssets.filter((a) => a.kind === 'script').length,
+      model3d: scopedAssets.filter((a) => a.kind === 'model3d').length,
     }),
     [scopedAssets],
   );
@@ -240,6 +268,7 @@ export function AssetsView() {
   const current = Math.max(0, Math.min(page, Math.max(0, pages - 1)));
   const pageItems = filtered.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
   const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  const draggingKeySet = useMemo(() => new Set(draggingKeys), [draggingKeys]);
 
   // Subfolders to display as folder cards in the right pane
   const visibleSubfolders = useMemo(() => {
@@ -258,14 +287,41 @@ export function AssetsView() {
     return getFolderBreadcrumb(assetFolders, scope.folderId);
   }, [assetFolders, scope]);
 
+  // Quick-file folder chips shown on the bottom floating dock (prioritizes recently used + top folders)
+  const quickTargetFolders = useMemo(() => {
+    const currentFolder = scope.kind === 'folder' ? scope.folderId : null;
+    const seen = new Set<string>();
+    const list: AssetFolder[] = [];
+    for (const fid of recentFolderIds) {
+      const f = folderById.get(fid);
+      if (f && f.id !== currentFolder && !seen.has(f.id)) {
+        seen.add(f.id);
+        list.push(f);
+      }
+    }
+    for (const { folder } of flatFolders) {
+      if (folder.id !== currentFolder && !seen.has(folder.id)) {
+        seen.add(folder.id);
+        list.push(folder);
+      }
+    }
+    return list.slice(0, 4);
+  }, [recentFolderIds, flatFolders, folderById, scope]);
+
+  const rememberRecentFolder = (folderId: string | null) => {
+    if (!folderId) return;
+    setRecentFolderIds((prev) => [folderId, ...prev.filter((id) => id !== folderId)].slice(0, 6));
+  };
+
   const switchScope = (next: FolderViewScope) => {
     setScope(next);
     setPage(0);
     setSelectedKeys([]);
+    setLastSelectedKey(null);
   };
 
-  const openCreateFolderModal = (parentId: string | null, pendingAssetKeys?: string[]) => {
-    setFolderModal({ mode: 'create', parentId, pendingAssetKeys });
+  const openCreateFolderModal = (parentId: string | null) => {
+    setFolderModal({ mode: 'create', parentId });
     setFolderNameInput('');
     setFolderParentInput(parentId ?? '');
     setFolderModalError('');
@@ -276,6 +332,37 @@ export function AssetsView() {
     setFolderNameInput(folder.name);
     setFolderParentInput(normalizeFolderParentId(folder.parentId) ?? '');
     setFolderModalError('');
+  };
+
+  const handleCreateStarterFolders = async () => {
+    if (creatingStarterSet) return;
+    setCreatingStarterSet(true);
+    const names = isZh ? STARTER_PRESET_FOLDERS.zh : STARTER_PRESET_FOLDERS.en;
+    let createdCount = 0;
+    try {
+      for (const name of names) {
+        const exists = assetFolders.some(
+          (f) => !normalizeFolderParentId(f.parentId) && f.name.toLowerCase() === name.toLowerCase(),
+        );
+        if (exists) continue;
+        await createAssetFolder({ name, parentId: null });
+        createdCount += 1;
+      }
+      pushToast(
+        createdCount > 0
+          ? isZh
+            ? `已一键创建 ${createdCount} 个常用制作文件夹`
+            : `Created ${createdCount} starter folder(s)`
+          : isZh
+            ? '常用文件夹已存在'
+            : 'Starter folders already exist',
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : isZh ? '创建失败' : 'Create failed', 'error');
+    } finally {
+      setCreatingStarterSet(false);
+    }
   };
 
   const handleSubmitFolderModal = async (e: React.FormEvent) => {
@@ -295,18 +382,8 @@ export function AssetsView() {
         if (parentId) {
           setExpandedFolderIds((prev) => ({ ...prev, [parentId]: true }));
         }
-        if (folderModal.pendingAssetKeys && folderModal.pendingAssetKeys.length > 0) {
-          await assignAssetsToFolder(folderModal.pendingAssetKeys, created.id);
-          setSelectedKeys([]);
-          pushToast(
-            isZh
-              ? `已创建「${created.name}」并移入 ${folderModal.pendingAssetKeys.length} 项资产`
-              : `Created "${created.name}" and moved ${folderModal.pendingAssetKeys.length} asset(s)`,
-            'success',
-          );
-        } else {
-          pushToast(isZh ? `已创建文件夹「${created.name}」` : `Created folder "${created.name}"`, 'success');
-        }
+        rememberRecentFolder(created.id);
+        pushToast(isZh ? `已创建文件夹「${created.name}」` : `Created folder "${created.name}"`, 'success');
       } else {
         const updated = await updateAssetFolder(folderModal.folder.id, {
           name: trimmed,
@@ -349,6 +426,7 @@ export function AssetsView() {
     if (assetKeys.length === 0) return;
     try {
       await assignAssetsToFolder(assetKeys, targetFolderId);
+      rememberRecentFolder(targetFolderId);
       setSelectedKeys((prev) => prev.filter((k) => !assetKeys.includes(k)));
       const folderName = targetFolderId ? folderById.get(targetFolderId)?.name : null;
       pushToast(
@@ -357,8 +435,8 @@ export function AssetsView() {
             ? `已移动 ${assetKeys.length} 项资产到「${folderName ?? '文件夹'}」`
             : `Moved ${assetKeys.length} asset(s) to "${folderName ?? 'folder'}"`
           : isZh
-            ? `已将 ${assetKeys.length} 项资产移出文件夹`
-            : `Removed ${assetKeys.length} asset(s) from folder`,
+            ? `已将 ${assetKeys.length} 项资产移至未归类`
+            : `Moved ${assetKeys.length} asset(s) to Unfiled`,
         'success',
       );
     } catch (err) {
@@ -366,8 +444,21 @@ export function AssetsView() {
     }
   };
 
-  const toggleSelectKey = (key: string) => {
+  const handleSelectAsset = (key: string, shiftKey = false) => {
+    if (shiftKey && lastSelectedKey) {
+      const allKeys = filtered.map((a) => makeAssetFolderKey(a.projectId, a.relativePath));
+      const start = allKeys.indexOf(lastSelectedKey);
+      const end = allKeys.indexOf(key);
+      if (start !== -1 && end !== -1) {
+        const [lo, hi] = start <= end ? [start, end] : [end, start];
+        const range = allKeys.slice(lo, hi + 1);
+        setSelectedKeys((prev) => [...new Set([...prev, ...range])]);
+        setLastSelectedKey(key);
+        return;
+      }
+    }
     setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+    setLastSelectedKey(key);
   };
 
   const toggleSelectPageAll = () => {
@@ -380,15 +471,36 @@ export function AssetsView() {
     }
   };
 
+  const selectAllFiltered = () => {
+    const allKeys = filtered.map((a) => makeAssetFolderKey(a.projectId, a.relativePath));
+    setSelectedKeys(allKeys);
+  };
+
+  const clearHoverExpand = () => {
+    if (hoverExpandTimerRef.current) {
+      clearTimeout(hoverExpandTimerRef.current.timer);
+      hoverExpandTimerRef.current = null;
+    }
+  };
+
   const handleDragStartAsset = (e: React.DragEvent, assetKey: string) => {
     const keysToMove = selectedKeySet.has(assetKey) && selectedKeys.length > 1 ? selectedKeys : [assetKey];
+    setDraggingKeys(keysToMove);
     e.dataTransfer.setData(DRAG_ASSET_KEYS_MIME, JSON.stringify(keysToMove));
     e.dataTransfer.effectAllowed = 'move';
   };
 
+  const handleDragEndAsset = () => {
+    setDraggingKeys([]);
+    setDropTargetId(null);
+    clearHoverExpand();
+  };
+
   const handleDropOnFolder = (e: React.DragEvent, targetFolderId: string | null) => {
     e.preventDefault();
+    clearHoverExpand();
     setDropTargetId(null);
+    setDraggingKeys([]);
     const raw = e.dataTransfer.getData(DRAG_ASSET_KEYS_MIME);
     if (!raw) return;
     try {
@@ -401,11 +513,29 @@ export function AssetsView() {
     }
   };
 
-  const handleDragOverTarget = (e: React.DragEvent, targetKey: string) => {
+  const handleDragOverTarget = (
+    e: React.DragEvent,
+    targetKey: string,
+    collapsedFolderId?: string,
+  ) => {
     if (!e.dataTransfer.types.includes(DRAG_ASSET_KEYS_MIME)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     if (dropTargetId !== targetKey) setDropTargetId(targetKey);
+    if (collapsedFolderId) {
+      if (hoverExpandTimerRef.current?.folderId !== collapsedFolderId) {
+        clearHoverExpand();
+        hoverExpandTimerRef.current = {
+          folderId: collapsedFolderId,
+          timer: setTimeout(() => {
+            setExpandedFolderIds((prev) => ({ ...prev, [collapsedFolderId]: true }));
+            hoverExpandTimerRef.current = null;
+          }, 450),
+        };
+      }
+    } else if (hoverExpandTimerRef.current) {
+      clearHoverExpand();
+    }
   };
 
   const badgeLabel = ({ kind, category, relativePath }: AssetItem) => {
@@ -416,6 +546,7 @@ export function AssetsView() {
       if (kind === 'video') return '视频';
       if (kind === 'audio') return '音频';
       if (kind === 'script') return '脚本';
+      if (kind === 'model3d') return '3D 模型';
     }
     return category && category !== 'final' ? category : kind;
   };
@@ -425,6 +556,15 @@ export function AssetsView() {
     if (folderModal?.mode !== 'rename') return new Set<string>();
     return collectFolderSubtreeIds(assetFolders, folderModal.folder.id);
   }, [folderModal, assetFolders]);
+
+  const selectionActive = batchMode || selectedKeys.length > 0;
+  const isDragging = draggingKeys.length > 0;
+
+  const selectedCommonFolderId = useMemo(() => {
+    if (selectedKeys.length === 0) return null;
+    const first = assetFolderAssignments[selectedKeys[0]] ?? null;
+    return selectedKeys.every((k) => (assetFolderAssignments[k] ?? null) === first) ? first : null;
+  }, [selectedKeys, assetFolderAssignments]);
 
   const renderFolderTreeNodes = (nodes: AssetFolderNode[]) => {
     return nodes.map((node) => {
@@ -438,12 +578,15 @@ export function AssetsView() {
       return (
         <div key={folder.id}>
           <div
-            className={`otv-folder-row ${isActive ? 'is-active' : ''} ${dropTargetId === targetKey ? 'is-drop-target' : ''}`}
+            className={`otv-folder-row is-droppable ${isActive ? 'is-active' : ''} ${dropTargetId === targetKey ? 'is-drop-target' : ''}`}
             style={{ paddingLeft: `calc(var(--od-space-6) + ${depth * 14}px)` }}
             data-testid={`asset-folder-item-${folder.id}`}
-            onDragOver={(e) => handleDragOverTarget(e, targetKey)}
+            onDragOver={(e) =>
+              handleDragOverTarget(e, targetKey, hasChildren && !isExpanded ? folder.id : undefined)
+            }
             onDragLeave={() => {
               if (dropTargetId === targetKey) setDropTargetId(null);
+              if (hoverExpandTimerRef.current?.folderId === folder.id) clearHoverExpand();
             }}
             onDrop={(e) => handleDropOnFolder(e, folder.id)}
           >
@@ -512,52 +655,25 @@ export function AssetsView() {
     });
   };
 
-  const renderMoveFolderDropdownItems = (assetKeys: string[], currentFolderId?: string) => (
-    <>
-      {flatFolders.map(({ folder, depth }) => (
-        <DropdownItem
-          key={folder.id}
-          onClick={() => void handleMoveAssets(assetKeys, folder.id)}
-        >
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 'var(--od-space-6)',
-              paddingLeft: `${depth * 12}px`,
-            }}
-          >
-            <RiFolderLine size={13} aria-hidden="true" />
-            <span>{folder.name}</span>
-            {currentFolderId === folder.id && <RiCheckLine size={12} aria-hidden="true" />}
-          </span>
-        </DropdownItem>
-      ))}
-      <DropdownItem
-        onClick={() =>
-          openCreateFolderModal(scope.kind === 'folder' ? scope.folderId : null, assetKeys)
-        }
-      >
-        <RiFolderAddLine size={14} aria-hidden="true" />
-        {isZh ? '新建文件夹并移入...' : 'New folder & move...'}
-      </DropdownItem>
-      {(currentFolderId || scope.kind === 'folder' || assetKeys.some((k) => Boolean(assetFolderAssignments[k]))) && (
-        <DropdownItem onClick={() => void handleMoveAssets(assetKeys, null)}>
-          <RiInboxLine size={14} aria-hidden="true" />
-          {isZh ? '移出文件夹（设为未归类）' : 'Remove from folder'}
-        </DropdownItem>
-      )}
-    </>
-  );
-
   const activeProjectGroup =
     scope.kind === 'project' ? projectGroups.find((p) => p.projectId === scope.projectId) : undefined;
-  const showBatchBar = batchMode || selectedKeys.length > 0;
   const pageKeys = pageItems.map((a) => makeAssetFolderKey(a.projectId, a.relativePath));
   const allOnPageSelected = pageKeys.length > 0 && pageKeys.every((k) => selectedKeySet.has(k));
+  const anySelectedHasFolder = selectedKeys.some((k) => Boolean(assetFolderAssignments[k]));
+
+  const kindTabs = [
+    { id: 'all', label: t.assets.all, count: counts.all },
+    { id: 'image', label: t.assets.images, count: counts.image },
+    { id: 'video', label: t.assets.videos, count: counts.video },
+    { id: 'audio', label: t.assets.audio, count: counts.audio },
+    { id: 'script', label: t.assets.scripts, count: counts.script },
+    ...(counts.model3d > 0 || kindFilter === 'model3d'
+      ? [{ id: 'model3d' as const, label: isZh ? '3D 模型' : '3D', count: counts.model3d }]
+      : []),
+  ];
 
   return (
-    <div className="otv-assets-page" data-testid="assets-view">
+    <div className={`otv-assets-page ${isDragging ? 'is-dragging-assets' : ''}`} data-testid="assets-view">
       <LazyStyle id="otv-assets-view" css={assetsViewCss} />
 
       <div className="otv-page-header">
@@ -565,8 +681,8 @@ export function AssetsView() {
           <h1 className="otv-page-title">{t.app.assets}</h1>
           <div className="otv-page-subtitle">
             {isZh
-              ? '按项目与自定义文件夹分类管理本地生成的图片、视频片段、配音与成片 MP4'
-              : 'Organize locally generated images, clips, audio stems, and stitched finals with project & custom folders'}
+              ? '按项目与自定义文件夹分类管理素材；支持拖拽、Shift 连选、悬浮快捷栏及搜索直建归类'
+              : 'Organize assets with folders via drag-and-drop, Shift range-select, quick-file bar, and instant search-create'}
           </div>
         </div>
         <div className="otv-assets-header-actions">
@@ -618,7 +734,7 @@ export function AssetsView() {
               </div>
 
               <div
-                className={`otv-folder-row ${scope.kind === 'unfiled' ? 'is-active' : ''} ${dropTargetId === 'unfiled' ? 'is-drop-target' : ''}`}
+                className={`otv-folder-row is-droppable ${scope.kind === 'unfiled' ? 'is-active' : ''} ${dropTargetId === 'unfiled' ? 'is-drop-target' : ''}`}
                 onDragOver={(e) => handleDragOverTarget(e, 'unfiled')}
                 onDragLeave={() => {
                   if (dropTargetId === 'unfiled') setDropTargetId(null);
@@ -656,9 +772,22 @@ export function AssetsView() {
 
             {folderTree.length === 0 ? (
               <div className="otv-folder-empty-hint">
-                {isZh
-                  ? '暂无自定义文件夹。点击「新建文件夹」按角色、场景、参考图或成片分类，支持直接拖拽归档。'
-                  : 'No custom folders yet. Create folders by cast, scenes, or deliveries, and drag assets right in.'}
+                <span>
+                  {isZh
+                    ? '暂无自定义文件夹。可按角色、场景、参考图与成片归类，支持拖拽、多选与搜索直建。'
+                    : 'No folders yet. Organize by cast, scenes, keyframes, and finals.'}
+                </span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={creatingStarterSet}
+                  data-testid="assets-create-starter-folders"
+                  icon={<RiSparklingLine size={13} aria-hidden="true" />}
+                  onClick={() => void handleCreateStarterFolders()}
+                >
+                  <span>{creatingStarterSet ? (isZh ? '创建中...' : 'Creating...') : (isZh ? '一键建常用分类 (6个)' : 'Create 6 Starter Folders')}</span>
+                </Button>
               </div>
             ) : (
               <div className="otv-folder-tree">{renderFolderTreeNodes(folderTree)}</div>
@@ -727,14 +856,20 @@ export function AssetsView() {
               {scope.kind === 'folder' &&
                 breadcrumbChain.map((crumb, idx) => {
                   const isLast = idx === breadcrumbChain.length - 1;
+                  const targetKey = `crumb:${crumb.id}`;
                   return (
                     <span key={crumb.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--od-space-4)' }}>
                       <RiArrowRightSLine size={14} className="otv-subtle" aria-hidden="true" />
                       <Button
                         type="button"
                         variant="plain"
-                        className={`otv-breadcrumb-btn ${isLast ? 'is-current' : ''}`}
+                        className={`otv-breadcrumb-btn ${!isLast ? 'is-droppable' : ''} ${isLast ? 'is-current' : ''} ${dropTargetId === targetKey ? 'is-drop-target' : ''}`}
                         onClick={() => switchScope({ kind: 'folder', folderId: crumb.id })}
+                        onDragOver={!isLast ? (e) => handleDragOverTarget(e, targetKey) : undefined}
+                        onDragLeave={!isLast ? () => {
+                          if (dropTargetId === targetKey) setDropTargetId(null);
+                        } : undefined}
+                        onDrop={!isLast ? (e) => handleDropOnFolder(e, crumb.id) : undefined}
                       >
                         {crumb.name}
                       </Button>
@@ -757,20 +892,21 @@ export function AssetsView() {
               )}
               <Button
                 type="button"
-                variant={showBatchBar ? 'primary' : 'secondary'}
+                variant={selectionActive ? 'primary' : 'secondary'}
                 size="sm"
                 data-testid="assets-batch-toggle"
                 icon={<RiCheckDoubleLine size={14} aria-hidden="true" />}
                 onClick={() => {
-                  if (showBatchBar) {
+                  if (selectionActive) {
                     setBatchMode(false);
                     setSelectedKeys([]);
+                    setLastSelectedKey(null);
                   } else {
                     setBatchMode(true);
                   }
                 }}
               >
-                <span>{showBatchBar ? (isZh ? '完成整理' : 'Done') : (isZh ? '批量整理' : 'Organize')}</span>
+                <span>{selectionActive ? (isZh ? '退出整理' : 'Done') : (isZh ? '批量整理' : 'Organize')}</span>
               </Button>
             </div>
           </div>
@@ -785,15 +921,7 @@ export function AssetsView() {
             >
               <TabsList aria-label={t.app.assets}>
                 <TabsIndicator />
-                {(
-                  [
-                    { id: 'all', label: t.assets.all, count: counts.all },
-                    { id: 'image', label: t.assets.images, count: counts.image },
-                    { id: 'video', label: t.assets.videos, count: counts.video },
-                    { id: 'audio', label: t.assets.audio, count: counts.audio },
-                    { id: 'script', label: t.assets.scripts, count: counts.script },
-                  ] as const
-                ).map((tab) => (
+                {kindTabs.map((tab) => (
                   <TabsTrigger key={tab.id} value={tab.id}>
                     <span>{tab.label}</span>
                     <span className="otv-pill-count">{tab.count}</span>
@@ -813,42 +941,56 @@ export function AssetsView() {
             </div>
           </div>
 
-          {showBatchBar && (
+          {selectionActive && (
             <div className="otv-assets-batch-bar" data-testid="assets-batch-bar">
               <div className="otv-assets-batch-info">
                 <span>
-                  {isZh
-                    ? `已选择 ${selectedKeys.length} 项资产（可直接拖拽到左侧文件夹，或点击右侧批量移动）`
-                    : `${selectedKeys.length} selected (drag to a folder or move in batch)`}
+                  {selectedKeys.length > 0
+                    ? isZh
+                      ? `已选 ${selectedKeys.length} 项（可点击整卡增减、Shift 连选区间，或直接点下方快捷归类）`
+                      : `${selectedKeys.length} selected (click cards or Shift-click to extend range)`
+                    : isZh
+                      ? '整理模式：直接点击任意卡片选中，支持 Shift 范围连选与拖拽到左侧文件夹'
+                      : 'Organize mode: click cards to select, Shift-click for range, or drag to folders'}
                 </span>
               </div>
               <div className="otv-assets-batch-actions">
                 <Button type="button" variant="secondary" size="sm" onClick={toggleSelectPageAll}>
                   {allOnPageSelected
                     ? isZh ? '取消全选本页' : 'Deselect page'
-                    : isZh ? '全选本页' : 'Select page'}
+                    : isZh ? `全选本页 (${pageItems.length})` : `Select page (${pageItems.length})`}
                 </Button>
-                <Dropdown>
-                  <DropdownTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="primary"
-                        size="sm"
-                        disabled={selectedKeys.length === 0}
-                        data-testid="assets-batch-move-btn"
-                        icon={<RiFolderTransferLine size={14} aria-hidden="true" />}
-                      >
-                        <span>{isZh ? '移动到文件夹' : 'Move to Folder'}</span>
-                      </Button>
-                    }
-                  />
-                  <DropdownContent container={portal} placement="bottom-end" positionerClassName="otv-od-positioner">
-                    {renderMoveFolderDropdownItems(selectedKeys)}
-                  </DropdownContent>
-                </Dropdown>
+                {filtered.length > pageItems.length && (
+                  <Button type="button" variant="secondary" size="sm" onClick={selectAllFiltered}>
+                    {isZh ? `全选筛选结果 (${filtered.length})` : `Select all (${filtered.length})`}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={selectedKeys.length === 0}
+                  data-testid="assets-batch-move-btn"
+                  icon={<RiFolderTransferLine size={14} aria-hidden="true" />}
+                  onClick={() =>
+                    setMoveDialog({
+                      assetKeys: selectedKeys,
+                      currentFolderId: selectedCommonFolderId,
+                    })
+                  }
+                >
+                  <span>{isZh ? '归类到文件夹...' : 'Move to Folder...'}</span>
+                </Button>
                 {selectedKeys.length > 0 && (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setSelectedKeys([])}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setSelectedKeys([]);
+                      setLastSelectedKey(null);
+                    }}
+                  >
                     {isZh ? '清空' : 'Clear'}
                   </Button>
                 )}
@@ -951,32 +1093,60 @@ export function AssetsView() {
               <p className="otv-muted" style={{ margin: 0 }}>
                 {scope.kind === 'folder' && visibleSubfolders.length === 0
                   ? isZh
-                    ? '该文件夹暂时为空：你可以从「全部资产 / 未归类」拖拽素材到这里，或用卡片菜单移动进来。'
-                    : 'This folder is empty. Drag assets here or use the Move menu on any asset card.'
+                    ? '该文件夹暂时为空：你可以从「全部资产 / 未归类」点击任意素材归类，或直接拖拽到这里。'
+                    : 'This folder is empty. Click any asset’s folder pill or drag assets here.'
                   : query.trim() || kindFilter !== 'all'
                     ? t.assets.noMatches
                     : t.assets.empty}
               </p>
+              {scope.kind === 'folder' && unfiledCount > 0 && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  icon={<RiInboxLine size={14} aria-hidden="true" />}
+                  onClick={() => switchScope({ kind: 'unfiled' })}
+                >
+                  <span>{isZh ? `去「未归类 (${unfiledCount})」挑选素材` : `Browse Unfiled (${unfiledCount})`}</span>
+                </Button>
+              )}
             </div>
           ) : (
-            <div className={`otv-assets-grid ${showBatchBar ? 'is-batch-mode' : ''}`}>
+            <div className={`otv-assets-grid ${selectionActive ? 'is-batch-mode' : ''}`}>
               {pageItems.map((asset) => {
                 const assetKey = makeAssetFolderKey(asset.projectId, asset.relativePath);
                 const assignedFolderId = assetFolderAssignments[assetKey];
                 const assignedFolder = assignedFolderId ? folderById.get(assignedFolderId) : undefined;
                 const isSelected = selectedKeySet.has(assetKey);
+                const isBeingDragged = draggingKeySet.has(assetKey);
                 const mediaUrl = api.getAssetFileUrl(asset.projectId, asset);
                 const FileIcon = asset.kind === 'model3d' ? ModelAssetIcon : RiFileTextLine;
+                const canPreview = asset.kind === 'image' || asset.kind === 'video';
+
+                const onCardPrimaryClick = (e: React.MouseEvent) => {
+                  if (selectionActive || e.shiftKey || e.metaKey || e.ctrlKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleSelectAsset(assetKey, e.shiftKey);
+                  } else if (canPreview) {
+                    setPreviewAsset(asset);
+                  }
+                };
 
                 return (
                   <div
                     key={assetKey}
                     draggable
                     onDragStart={(e) => handleDragStartAsset(e, assetKey)}
-                    className={`otv-card otv-asset-card ${isSelected ? 'is-selected' : ''}`}
+                    onDragEnd={handleDragEndAsset}
+                    className={`otv-card otv-asset-card ${isSelected ? 'is-selected' : ''} ${isBeingDragged ? 'is-dragging' : ''}`}
                     data-testid="asset-card"
                   >
-                    <div className="otv-media-stage">
+                    <div
+                      className="otv-media-stage"
+                      onClick={onCardPrimaryClick}
+                      style={{ cursor: selectionActive || canPreview ? 'pointer' : undefined }}
+                    >
                       <Button
                         type="button"
                         variant="plain"
@@ -985,24 +1155,33 @@ export function AssetsView() {
                         aria-pressed={isSelected}
                         onClick={(e) => {
                           e.stopPropagation();
-                          toggleSelectKey(assetKey);
+                          handleSelectAsset(assetKey, e.shiftKey);
                         }}
                       >
                         {isSelected && <RiCheckLine size={14} aria-hidden="true" />}
                       </Button>
 
-                      {(asset.kind === 'image' || asset.kind === 'video') && (
-                        <Dialog.Trigger
-                          handle={preview}
-                          payload={asset}
-                          className="otv-asset-preview"
+                      {canPreview && (
+                        <IconButton
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="otv-asset-preview-btn"
+                          title={t.assets.preview}
                           aria-label={`${t.assets.preview} ${asset.name}`}
-                        >
-                          <MediaThumbnail src={mediaUrl} kind={asset.kind} alt={asset.name} />
-                        </Dialog.Trigger>
+                          icon={<RiEyeLine size={14} aria-hidden="true" />}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewAsset(asset);
+                          }}
+                        />
+                      )}
+
+                      {(asset.kind === 'image' || asset.kind === 'video') && (
+                        <MediaThumbnail src={mediaUrl} kind={asset.kind} alt={asset.name} />
                       )}
                       {asset.kind === 'audio' && (
-                        <div className="otv-audio-stage">
+                        <div className="otv-audio-stage" onClick={(e) => { if (!selectionActive) e.stopPropagation(); }}>
                           <div className="otv-audio-waves" aria-hidden="true">
                             {WAVE_HEIGHTS.map((h, idx) => (
                               <span key={idx} style={{ height: h }} />
@@ -1033,21 +1212,51 @@ export function AssetsView() {
                       </span>
                     </div>
 
-                    <div className="otv-asset-body">
+                    <div
+                      className="otv-asset-body"
+                      onClick={selectionActive ? (e) => {
+                        e.stopPropagation();
+                        handleSelectAsset(assetKey, e.shiftKey);
+                      } : undefined}
+                    >
                       <div className="otv-asset-title" title={asset.name}>
                         {asset.name}
                       </div>
 
-                      {assignedFolder && (
+                      {assignedFolder ? (
                         <Button
                           type="button"
                           variant="plain"
                           className="otv-asset-folder-pill"
-                          title={assignedFolder.name}
-                          onClick={() => switchScope({ kind: 'folder', folderId: assignedFolder.id })}
+                          title={isZh ? `进入「${assignedFolder.name}」` : assignedFolder.name}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            switchScope({ kind: 'folder', folderId: assignedFolder.id });
+                          }}
                         >
                           <RiFolderLine size={11} aria-hidden="true" />
                           <span className="otv-asset-folder-pill-name">{assignedFolder.name}</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="plain"
+                          className="otv-asset-folder-pill is-unfiled"
+                          data-testid="asset-card-unfiled-pill"
+                          title={isZh ? '点击立即归类到文件夹' : 'Click to file into folder'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMoveDialog({
+                              assetKeys: [assetKey],
+                              targetLabel: asset.name,
+                              currentFolderId: null,
+                            });
+                          }}
+                        >
+                          <RiInboxLine size={11} aria-hidden="true" />
+                          <span className="otv-asset-folder-pill-name">
+                            {isZh ? '未归类 · 点击归类' : 'Unfiled · File'}
+                          </span>
                         </Button>
                       )}
 
@@ -1067,31 +1276,32 @@ export function AssetsView() {
                         </span>
 
                         <div className="otv-asset-card-actions">
-                          <Dropdown>
-                            <DropdownTrigger
-                              render={
-                                <IconButton
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  title={isZh ? '移动到文件夹' : 'Move to folder'}
-                                  aria-label={isZh ? '移动到文件夹' : 'Move to folder'}
-                                  icon={<RiFolderTransferLine size={13} aria-hidden="true" />}
-                                />
-                              }
-                            />
-                            <DropdownContent container={portal} placement="bottom-end" positionerClassName="otv-od-positioner">
-                              {renderMoveFolderDropdownItems([assetKey], assignedFolder?.id)}
-                            </DropdownContent>
-                          </Dropdown>
+                          <IconButton
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            data-testid="asset-card-move-btn"
+                            title={isZh ? '归类 / 移动到文件夹' : 'Move to folder'}
+                            aria-label={isZh ? '归类 / 移动到文件夹' : 'Move to folder'}
+                            icon={<RiFolderTransferLine size={13} aria-hidden="true" />}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMoveDialog({
+                                assetKeys: [assetKey],
+                                targetLabel: asset.name,
+                                currentFolderId: assignedFolder?.id ?? null,
+                              });
+                            }}
+                          />
 
                           <Button
                             type="button"
                             variant="plain"
                             className="otv-link-action"
-                            onClick={() =>
-                              void navigate(buildWorkspacePath(asset.projectId, 'canvas', asset.canvasId))
-                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void navigate(buildWorkspacePath(asset.projectId, 'canvas', asset.canvasId));
+                            }}
                           >
                             <span>{isZh ? '打开项目' : 'Open'}</span>
                             <RiArrowRightUpLine size={12} aria-hidden="true" />
@@ -1104,29 +1314,117 @@ export function AssetsView() {
               })}
             </div>
           )}
+
+          {/* Bottom Sticky Quick-File Dock when >= 1 asset is selected */}
+          {selectedKeys.length > 0 && (
+            <div className="otv-assets-floating-dock" data-testid="assets-floating-dock">
+              <div className="otv-assets-floating-group">
+                <span style={{ fontWeight: 600, fontSize: 'var(--od-text-sm)' }}>
+                  {isZh ? `已选 ${selectedKeys.length} 项` : `${selectedKeys.length} selected`}
+                </span>
+                {quickTargetFolders.length > 0 && (
+                  <>
+                    <span className="otv-subtle" style={{ fontSize: 'var(--od-text-xs)' }}>
+                      {isZh ? '一键移入：' : 'Quick move:'}
+                    </span>
+                    {quickTargetFolders.map((folder) => (
+                      <Button
+                        key={folder.id}
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        data-testid={`quick-move-folder-${folder.id}`}
+                        icon={<RiFolderLine size={13} aria-hidden="true" />}
+                        onClick={() => void handleMoveAssets(selectedKeys, folder.id)}
+                      >
+                        <span>{folder.name}</span>
+                      </Button>
+                    ))}
+                  </>
+                )}
+              </div>
+
+              <div className="otv-assets-floating-group">
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  icon={<RiFolderTransferLine size={14} aria-hidden="true" />}
+                  onClick={() =>
+                    setMoveDialog({
+                      assetKeys: selectedKeys,
+                      currentFolderId: selectedCommonFolderId,
+                    })
+                  }
+                >
+                  <span>{isZh ? '选择 / 新建文件夹...' : 'More / New...'}</span>
+                </Button>
+                {anySelectedHasFolder && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    icon={<RiInboxLine size={14} aria-hidden="true" />}
+                    onClick={() => void handleMoveAssets(selectedKeys, null)}
+                  >
+                    <span>{isZh ? '移至未归类' : 'Unfile'}</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setSelectedKeys([]);
+                    setLastSelectedKey(null);
+                  }}
+                >
+                  {isZh ? '取消选择' : 'Clear'}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Media Preview Dialog */}
-      <Dialog.Root handle={preview}>
-        {({ payload }) => payload && (
+      <Dialog.Root open={previewAsset !== null} onOpenChange={(open) => { if (!open) setPreviewAsset(null); }}>
+        {previewAsset && (
           <Dialog.Portal container={portal}>
             <Dialog.Viewport className="otv-modal-backdrop">
               <Dialog.Popup className="otv-modal otv-asset-dialog">
                 <div className="otv-modal-header">
-                  <Dialog.Title className="otv-modal-title" title={payload.name}>{payload.name}</Dialog.Title>
+                  <Dialog.Title className="otv-modal-title" title={previewAsset.name}>{previewAsset.name}</Dialog.Title>
                   <Dialog.Close render={
                     <IconButton variant="ghost" size="sm" aria-label={t.app.close} icon={<RiCloseLine size={16} />} />
                   } />
                 </div>
-                {payload.kind === 'video'
-                  ? <video src={api.getAssetFileUrl(payload.projectId, payload)} controls autoPlay playsInline />
-                  : <img src={api.getAssetFileUrl(payload.projectId, payload)} alt={payload.name} />}
+                {previewAsset.kind === 'video'
+                  ? <video src={api.getAssetFileUrl(previewAsset.projectId, previewAsset)} controls autoPlay playsInline />
+                  : <img src={api.getAssetFileUrl(previewAsset.projectId, previewAsset)} alt={previewAsset.name} />}
               </Dialog.Popup>
             </Dialog.Viewport>
           </Dialog.Portal>
         )}
       </Dialog.Root>
+
+      {/* Searchable Move / Quick-Create Folder Picker Dialog */}
+      <AssetFolderMoveDialog
+        open={moveDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setMoveDialog(null);
+        }}
+        assetKeys={moveDialog?.assetKeys ?? []}
+        targetLabel={moveDialog?.targetLabel}
+        currentFolderId={moveDialog?.currentFolderId}
+        defaultParentId={scope.kind === 'folder' ? scope.folderId : null}
+        onMoved={(targetFolderId) => {
+          rememberRecentFolder(targetFolderId);
+          setSelectedKeys((prev) =>
+            prev.filter((k) => !(moveDialog?.assetKeys ?? []).includes(k)),
+          );
+        }}
+      />
 
       {/* Create / Rename Folder Dialog */}
       <Dialog.Root open={folderModal !== null} onOpenChange={(open) => { if (!open) setFolderModal(null); }}>
@@ -1161,6 +1459,30 @@ export function AssetsView() {
                       maxLength={80}
                     />
                   </label>
+
+                  {folderModal?.mode === 'create' && (
+                    <div className="otv-folder-field">
+                      <span className="otv-folder-field-label">
+                        {isZh ? '常用名称快填（点击填入）：' : 'Quick presets:'}
+                      </span>
+                      <div className="otv-folder-presets">
+                        {(isZh ? STARTER_PRESET_FOLDERS.zh : STARTER_PRESET_FOLDERS.en).map((preset) => (
+                          <Button
+                            key={preset}
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => {
+                              setFolderNameInput(preset);
+                              if (folderModalError) setFolderModalError('');
+                            }}
+                          >
+                            {preset}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   <label className="otv-folder-field">
                     <span className="otv-folder-field-label">{isZh ? '上级文件夹（可选）' : 'Parent Folder (optional)'}</span>

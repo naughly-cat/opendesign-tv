@@ -167,7 +167,23 @@
   opacity: 1;
 }
 
+.otv-assets-page.is-dragging-assets .otv-folder-row.is-droppable,
+.otv-assets-page.is-dragging-assets .otv-folder-card,
+.otv-assets-page.is-dragging-assets .otv-breadcrumb-btn.is-droppable {
+  outline: 1px dashed var(--otv-accent);
+  outline-offset: -1px;
+}
+
+.otv-breadcrumb-btn.is-drop-target {
+  background: var(--otv-accent-soft);
+  color: var(--otv-text-1);
+  box-shadow: inset 0 0 0 1.5px var(--otv-accent);
+}
+
 .otv-folder-empty-hint {
+  display: flex;
+  flex-direction: column;
+  gap: var(--od-space-8);
   padding: var(--od-space-8) var(--od-space-8);
   border-radius: var(--od-radius-md);
   background: var(--otv-inset);
@@ -348,12 +364,32 @@
   box-shadow: 0 0 0 1px var(--otv-accent);
 }
 
+.otv-asset-card.is-dragging {
+  opacity: 0.55;
+}
+
 .otv-asset-card .otv-media-stage {
   position: relative;
 }
 
 .otv-asset-card .otv-media-badge {
   pointer-events: none;
+}
+
+.otv-asset-preview-btn {
+  position: absolute;
+  bottom: var(--od-space-8);
+  right: var(--od-space-8);
+  z-index: 3;
+  background: var(--otv-surface-1);
+  border: 1px solid var(--od-border);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.otv-asset-card:hover .otv-asset-preview-btn,
+.otv-asset-card:focus-within .otv-asset-preview-btn {
+  opacity: 1;
 }
 
 .otv-asset-select-check {
@@ -431,9 +467,44 @@
   align-self: flex-start;
 }
 
+.otv-asset-folder-pill.is-unfiled {
+  color: var(--otv-text-3);
+  border: 1px dashed var(--od-border);
+  background: transparent;
+}
+
 .otv-asset-folder-pill:hover {
   background: var(--otv-hover);
   color: var(--otv-text-1);
+}
+
+.otv-assets-floating-dock {
+  position: sticky;
+  bottom: var(--od-space-16);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--od-space-10);
+  flex-wrap: wrap;
+  padding: var(--od-space-10) var(--od-space-14);
+  border-radius: var(--od-radius-lg);
+  border: 1px solid var(--otv-accent);
+  background: var(--otv-surface-1);
+  box-shadow: var(--otv-shadow-lg);
+}
+
+.otv-assets-floating-group {
+  display: flex;
+  align-items: center;
+  gap: var(--od-space-6);
+  flex-wrap: wrap;
+}
+
+.otv-folder-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--od-space-6);
 }
 
 .otv-asset-folder-pill-name {
