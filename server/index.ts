@@ -1,6 +1,8 @@
 import { cleanupLocalIntegrations } from './mcp/cleanup.ts';
 import { ChildProcessRegistry } from './child-processes.ts';
 import { ArchiveTooLarge, receiveArchive } from './projects/archive-upload.ts';
+import { AssetFolderError, AssetFolderStore } from './projects/asset-folders.ts';
+import { makeAssetFolderKey } from '../shared/asset-folders.ts';
 import { fileValidator } from './file-cache.ts';
 import { desktopRuntimeConfig, type RuntimeConfigStore } from './signed-config/store.ts';
 import { defaultRuntimeConfig } from '../shared/runtime-config.ts';
@@ -354,6 +356,9 @@ export async function createServer(
   const providers = options.configPath
     ? new ProviderService(options.configPath)
     : getProviderService();
+  const assetFolders = new AssetFolderStore(
+    path.join(path.dirname(providers.configPath), 'asset-folders.json'),
+  );
 
   const tracker = new OpenTvTracker({
     configFilePath: providers.configPath,
@@ -530,6 +535,16 @@ export async function createServer(
           code: err.code,
         },
         err.statusCode as 400 | 404 | 409 | 500 | 502 | 503,
+      );
+    }
+    if (err instanceof AssetFolderError) {
+      recordServerError(err.statusCode, err.code);
+      return c.json(
+        {
+          error: err.message,
+          code: err.code,
+        },
+        err.statusCode,
       );
     }
     const message = err instanceof Error ? err.message : String(err);
@@ -1214,6 +1229,57 @@ export async function createServer(
     return assetResponse(c, { assets });
   });
 
+  api.get('/asset-folders', async (c) => {
+    const state = await assetFolders.getState();
+    return c.json(state);
+  });
+
+  api.post('/asset-folders', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      parentId?: string | null;
+      projectId?: string | null;
+    };
+    const result = await assetFolders.createFolder({
+      name: body.name ?? '',
+      parentId: body.parentId,
+      projectId: body.projectId,
+    });
+    emitEvent({ type: 'assets:updated', payload: { foldersChanged: true } });
+    return c.json(result, 201);
+  });
+
+  api.patch('/asset-folders/:folderId', async (c) => {
+    const folderId = c.req.param('folderId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      parentId?: string | null;
+    };
+    const result = await assetFolders.updateFolder(folderId, {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.parentId !== undefined ? { parentId: body.parentId } : {}),
+    });
+    emitEvent({ type: 'assets:updated', payload: { foldersChanged: true } });
+    return c.json(result);
+  });
+
+  api.delete('/asset-folders/:folderId', async (c) => {
+    const folderId = c.req.param('folderId');
+    const result = await assetFolders.deleteFolder(folderId);
+    emitEvent({ type: 'assets:updated', payload: { foldersChanged: true } });
+    return c.json(result);
+  });
+
+  api.post('/asset-folders/assign', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      assetKeys?: string[];
+      folderId?: string | null;
+    };
+    const state = await assetFolders.assignAssets(body.assetKeys ?? [], body.folderId ?? null);
+    emitEvent({ type: 'assets:updated', payload: { foldersChanged: true } });
+    return c.json(state);
+  });
+
   api.get('/projects/:id/assets', async (c) => {
     const projectId = c.req.param('id');
     const kind = (c.req.query('kind') as AssetKind | undefined) || undefined;
@@ -1396,6 +1462,7 @@ export async function createServer(
       return c.json({ error: 'Query param "path" is required' }, 400);
     }
     await store.deleteAsset(projectId, relPath);
+    await assetFolders.removeAssetAssignment(makeAssetFolderKey(projectId, relPath));
     emitEvent({
       type: 'assets:updated',
       projectId,

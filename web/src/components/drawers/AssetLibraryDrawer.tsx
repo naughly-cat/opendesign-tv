@@ -5,6 +5,7 @@ import RiAppsLine from 'open-design-ui/icons/apps-line';
 import RiFileTextLine from 'open-design-ui/icons/file-text-line';
 import RiFilmLine from 'open-design-ui/icons/film-line';
 import RiFolderAddLine from 'open-design-ui/icons/folder-add-line';
+import RiFolderLine from 'open-design-ui/icons/folder-line';
 import RiImageLine from 'open-design-ui/icons/image-line';
 import RiLoader4Line from 'open-design-ui/icons/loader-4-line';
 import RiMultiImageLine from 'open-design-ui/icons/multi-image-line';
@@ -15,6 +16,12 @@ import { ModelAssetIcon } from '@/components/common/ToolIcons';
 import { Button } from 'open-design-ui/button';
 import { cn } from 'open-design-ui/cn';
 import { Tabs, TabsIndicator, TabsList, TabsTrigger } from 'open-design-ui/tabs';
+import {
+  buildAssetFolderTree,
+  collectFolderSubtreeIds,
+  flattenAssetFolderTree,
+  makeAssetFolderKey,
+} from '@shared/asset-folders';
 import {
   ASSET_UPLOAD_ACCEPT,
   buildTextNodeDataFromContent,
@@ -49,8 +56,11 @@ export const AssetLibraryDrawer: React.FC = () => {
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const projectAssets = useAppStore((s) => s.projectAssets);
   const allAssets = useAppStore((s) => s.allAssets);
+  const assetFolders = useAppStore((s) => s.assetFolders);
+  const assetFolderAssignments = useAppStore((s) => s.assetFolderAssignments);
   const refreshProjectAssets = useAppStore((s) => s.refreshProjectAssets);
   const refreshAllAssets = useAppStore((s) => s.refreshAllAssets);
+  const refreshAssetFolders = useAppStore((s) => s.refreshAssetFolders);
   const uploadAsset = useAppStore((s) => s.uploadAsset);
   const addNode = useAppStore((s) => s.addNode);
   const openModal = useAppStore((s) => s.openModal);
@@ -64,6 +74,7 @@ export const AssetLibraryDrawer: React.FC = () => {
   });
   const [scope, setScope] = useState<'project' | 'all'>('project');
   const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video' | 'audio' | 'script' | 'model3d'>('all');
+  const [folderFilter, setFolderFilter] = useState<string>('__all__');
   const [query, setQuery] = useState('');
   const [uploading, setUploading] = useState(false);
 
@@ -86,12 +97,30 @@ export const AssetLibraryDrawer: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    void refreshAssetFolders();
     if (scope === 'all') {
       void refreshAllAssets();
     } else if (activeProjectId) {
       void refreshProjectAssets(activeProjectId);
     }
-  }, [scope, activeProjectId, refreshAllAssets, refreshProjectAssets]);
+  }, [scope, activeProjectId, refreshAllAssets, refreshProjectAssets, refreshAssetFolders]);
+
+  const flatFolders = useMemo(
+    () => flattenAssetFolderTree(buildAssetFolderTree(assetFolders)),
+    [assetFolders],
+  );
+  const folderIdsSet = useMemo(() => new Set(assetFolders.map((f) => f.id)), [assetFolders]);
+  const activeFolderSubtree = useMemo(() => {
+    if (folderFilter === '__all__' || folderFilter === '__unfiled__') return null;
+    if (!folderIdsSet.has(folderFilter)) return null;
+    return collectFolderSubtreeIds(assetFolders, folderFilter);
+  }, [assetFolders, folderFilter, folderIdsSet]);
+
+  useEffect(() => {
+    if (folderFilter !== '__all__' && folderFilter !== '__unfiled__' && !folderIdsSet.has(folderFilter)) {
+      setFolderFilter('__all__');
+    }
+  }, [folderFilter, folderIdsSet]);
 
   const rawAssets: AssetItem[] = useMemo(() => {
     if (scope === 'all') return allAssets;
@@ -107,11 +136,18 @@ export const AssetLibraryDrawer: React.FC = () => {
       if (tab === 'team' && a.category !== 'character' && a.category !== 'scene' && a.category !== 'final') {
         return false;
       }
+      if (folderFilter === '__unfiled__') {
+        const assigned = assetFolderAssignments[makeAssetFolderKey(a.projectId, a.relativePath)];
+        if (assigned && folderIdsSet.has(assigned)) return false;
+      } else if (activeFolderSubtree) {
+        const assigned = assetFolderAssignments[makeAssetFolderKey(a.projectId, a.relativePath)];
+        if (!assigned || !activeFolderSubtree.has(assigned)) return false;
+      }
       if (kindFilter !== 'all' && a.kind !== kindFilter) return false;
       if (q && !a.name.toLowerCase().includes(q) && !a.relativePath.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [rawAssets, tab, kindFilter, query]);
+  }, [rawAssets, tab, folderFilter, assetFolderAssignments, folderIdsSet, activeFolderSubtree, kindFilter, query]);
 
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0 || !activeProjectId) return;
@@ -307,6 +343,34 @@ export const AssetLibraryDrawer: React.FC = () => {
           placeholder={isZh ? '搜索本地图片、视频或音频...' : 'Filter local assets...'}
         />
       </div>
+
+      {flatFolders.length > 0 && (
+        <div className="otv-search-wrap" data-testid="asset-drawer-folder-filter">
+          <RiFolderLine size={14} className="otv-subtle" aria-hidden="true" />
+          <select
+            aria-label={isZh ? '按文件夹筛选' : 'Filter by folder'}
+            value={folderFilter}
+            onChange={(e) => setFolderFilter(e.target.value)}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              border: 0,
+              background: 'transparent',
+              color: 'inherit',
+              fontSize: 'inherit',
+              outline: 'none',
+            }}
+          >
+            <option value="__all__">{isZh ? '全部文件夹' : 'All folders'}</option>
+            <option value="__unfiled__">{isZh ? '未归类资产' : 'Unfiled'}</option>
+            {flatFolders.map(({ folder, depth }) => (
+              <option key={folder.id} value={folder.id}>
+                {`${'　'.repeat(depth)}${depth > 0 ? '└ ' : ''}${folder.name}`}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       <div className="otv-chip-rail">
         {(

@@ -76,6 +76,7 @@ import type {
   AgentTurnFeedback,
   AppEvent,
   AspectRatio,
+  AssetFolder,
   AssetItem,
   AssetRef,
   CanvasDocument,
@@ -779,6 +780,8 @@ export interface AppState {
   projectAssets: Record<string, AssetItem[]>;
   canvasMediaHealth: Record<string, MediaHealthMap>;
   allAssets: AssetItem[];
+  assetFolders: AssetFolder[];
+  assetFolderAssignments: Record<string, string>;
   userPresets: MaterialPreset[];
 
   providers: ProviderConfig[];
@@ -991,6 +994,11 @@ export interface AppState {
     canvasOverride?: CanvasDocument,
   ) => Promise<MediaHealthMap>;
   refreshAllAssets: () => Promise<void>;
+  refreshAssetFolders: () => Promise<void>;
+  createAssetFolder: (input: { name: string; parentId?: string | null; projectId?: string | null }) => Promise<AssetFolder>;
+  updateAssetFolder: (folderId: string, patch: { name?: string; parentId?: string | null }) => Promise<AssetFolder>;
+  deleteAssetFolder: (folderId: string) => Promise<string[]>;
+  assignAssetsToFolder: (assetKeys: string[], folderId: string | null) => Promise<void>;
   uploadAsset: (
     projectId: string,
     file: File,
@@ -1758,6 +1766,8 @@ function createAppStore(
   projectAssets: {},
   canvasMediaHealth: {},
   allAssets: [],
+  assetFolders: [],
+  assetFolderAssignments: {},
   userPresets: readStoredPresets(preferences),
 
   providers: [],
@@ -1809,7 +1819,7 @@ function createAppStore(
 
   defaultAspectRatio: '16:9',
   defaultResolution: '720p',
-  announcementDismissed: false,
+  announcementDismissed: true,
 
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise;
@@ -3791,6 +3801,53 @@ function createAppStore(
     }
   },
 
+  refreshAssetFolders: async () => {
+    try {
+      const state = await api.getAssetFolders();
+      set({
+        assetFolders: state.folders,
+        assetFolderAssignments: state.assignments,
+      });
+    } catch {
+      // keep existing folder state on transient errors
+    }
+  },
+
+  createAssetFolder: async (input) => {
+    const res = await api.createAssetFolder(input);
+    set({
+      assetFolders: res.state.folders,
+      assetFolderAssignments: res.state.assignments,
+    });
+    return res.folder;
+  },
+
+  updateAssetFolder: async (folderId, patch) => {
+    const res = await api.updateAssetFolder(folderId, patch);
+    set({
+      assetFolders: res.state.folders,
+      assetFolderAssignments: res.state.assignments,
+    });
+    return res.folder;
+  },
+
+  deleteAssetFolder: async (folderId) => {
+    const res = await api.deleteAssetFolder(folderId);
+    set({
+      assetFolders: res.state.folders,
+      assetFolderAssignments: res.state.assignments,
+    });
+    return res.deletedIds;
+  },
+
+  assignAssetsToFolder: async (assetKeys, folderId) => {
+    const state = await api.assignAssetsToFolder(assetKeys, folderId);
+    set({
+      assetFolders: state.folders,
+      assetFolderAssignments: state.assignments,
+    });
+  },
+
   uploadAsset: async (projectId, file, opts) => {
     const asset = await api.uploadAsset(projectId, file, opts);
     await get().refreshProjectAssets(projectId);
@@ -4921,10 +4978,15 @@ function createAppStore(
       return;
     }
 
-    if (event.type === 'assets:updated' && event.projectId) {
-      void state.refreshProjectAssets(event.projectId);
-      if (state.activeProjectId === event.projectId && state.activeCanvasId) {
-        void state.refreshCanvasMediaHealth(event.projectId, state.activeCanvasId);
+    if (event.type === 'assets:updated') {
+      if (event.payload?.foldersChanged) {
+        void state.refreshAssetFolders();
+      }
+      if (event.projectId) {
+        void state.refreshProjectAssets(event.projectId);
+        if (state.activeProjectId === event.projectId && state.activeCanvasId) {
+          void state.refreshCanvasMediaHealth(event.projectId, state.activeCanvasId);
+        }
       }
       return;
     }

@@ -4,7 +4,6 @@ import { PortalContainer } from "../../productRoot";
 import { getHost, titleBar } from '../../host';
 import { use, useEffect, useState } from 'react';
 import RiArrowDownSLine from 'open-design-ui/icons/arrow-down-s-line';
-import RiArrowRightLine from 'open-design-ui/icons/arrow-right-line';
 import RiChat3Line from 'open-design-ui/icons/chat-3-line';
 import RiCloseLine from 'open-design-ui/icons/close-line';
 import RiKanbanView from 'open-design-ui/icons/kanban-view';
@@ -19,7 +18,6 @@ import { buildWorkspacePath, parseWorkspacePath, pathToHomeTab } from '../../rou
 import { confirmCanvasLeave, showPricing, useAppStore } from '../../store/useAppStore';
 import { useI18n } from '../../store/useI18n';
 import { trackUiClick } from '../../tracking/tracert';
-import { useElementViewed } from '../../tracking/useElementViewed';
 import {
   OPENTV_GITHUB_REPOSITORY,
   peekRepositoryStars,
@@ -101,10 +99,8 @@ export function ProjectTabBar() {
   const navigate = useNavigate();
 
   const notices = useAppStore(s => s.runtimeConfig.notices);
-  const showAnnouncement = useAppStore(s =>
-    !s.announcementDismissed && s.runtimeConfig.featureFlags.pricingPageEnabled && !notices.length);
-  const hasBanner = showAnnouncement || notices.length > 0;
-  const dismissAnnouncement = useAppStore((s) => s.dismissAnnouncement);
+  // Promo announcement bar ("1/10 Cost · MiniMax H3 & HappyWan") is permanently disabled in this custom fork.
+  const hasBanner = notices.length > 0;
   const homeTab = pathToHomeTab(location.pathname);
   const isHome = homeTab === 'home';
 
@@ -115,7 +111,6 @@ export function ProjectTabBar() {
   const closeProjectTab = useAppStore((s) => s.closeProjectTab);
   const openModal = useAppStore((s) => s.openModal);
   const pricing = useAppStore(showPricing);
-  const openPricingPage = useAppStore(s => s.openPricingPage);
   const inPortal = use(PortalContainer) !== undefined;
   const standalone = useAppStore(s => s.standalone);
   const showWallet = pricing && !inPortal && canOpenPricingPage(standalone);
@@ -123,13 +118,6 @@ export function ProjectTabBar() {
   const parsedWorkspace = parseWorkspacePath(location.pathname);
   const host = getHost();
   const windowInsets = host.available(titleBar) ? host.insets : undefined;
-  useElementViewed(
-    showAnnouncement,
-    showAnnouncement ? 'home_banner:promo' : null,
-    'home_banner',
-    'promo_banner',
-    { hook_id: 'home_banner_pricing' },
-  );
 
   const handleCloseTab = async (pid: string) => {
     if (useAppStore.getState().activeProjectId === pid && !await confirmCanvasLeave()) return;
@@ -312,40 +300,6 @@ export function ProjectTabBar() {
               <span key={index}>{locale === 'zh-CN' && notice.zh ? notice.zh : notice.en}</span>
             ))}
           </div>
-        </aside>
-      )}
-      {showAnnouncement && (
-        <aside className="otv-announcement" style={windowInsets}>
-          <div className="otv-announcement-content">
-            <span className="otv-announcement-copy">{t.home.announcement}</span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              disabled={!pricing}
-              title={pricing ? undefined : t.app.hostBillingUnavailable}
-              onClick={() => {
-                if (showWallet) return openPricingPage('home_banner_pricing');
-                trackUiClick('home_banner', 'open_pricing', { hook_id: 'home_banner_pricing' });
-                openModal('pricing', undefined, 'home_banner_pricing');
-              }}
-            >
-              {t.home.viewModels}
-              <RiArrowRightLine size={13} aria-hidden="true" />
-            </Button>
-          </div>
-          <IconButton
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => {
-              trackUiClick('home_banner', 'dismiss');
-              dismissAnnouncement();
-            }}
-            aria-label={t.home.dismissBanner}
-            data-testid="dismiss-banner"
-            icon={<RiCloseLine size={14} aria-hidden="true" />}
-          />
         </aside>
       )}
       {tabBar}

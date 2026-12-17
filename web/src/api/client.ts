@@ -16,6 +16,8 @@ import type {
   AgentTaskSummary,
   AgentTurnFeedback,
   AspectRatio,
+  AssetFolder,
+  AssetFolderState,
   AssetItem,
   AssetKind,
   AssetRef,
@@ -557,6 +559,51 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/assets?path=${encodeURIComponent(relativePath)}`,
       { method: 'DELETE' },
     );
+  },
+
+  async getAssetFolders(): Promise<AssetFolderState> {
+    return request<AssetFolderState>('/asset-folders');
+  },
+
+  async createAssetFolder(input: {
+    name: string;
+    parentId?: string | null;
+    projectId?: string | null;
+  }): Promise<{ folder: AssetFolder; state: AssetFolderState }> {
+    return request<{ folder: AssetFolder; state: AssetFolderState }>('/asset-folders', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async updateAssetFolder(
+    folderId: string,
+    patch: { name?: string; parentId?: string | null },
+  ): Promise<{ folder: AssetFolder; state: AssetFolderState }> {
+    return request<{ folder: AssetFolder; state: AssetFolderState }>(
+      `/asset-folders/${encodeURIComponent(folderId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+
+  async deleteAssetFolder(folderId: string): Promise<{ deletedIds: string[]; state: AssetFolderState }> {
+    return request<{ deletedIds: string[]; state: AssetFolderState }>(
+      `/asset-folders/${encodeURIComponent(folderId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  async assignAssetsToFolder(
+    assetKeys: string[],
+    folderId: string | null,
+  ): Promise<AssetFolderState> {
+    return request<AssetFolderState>('/asset-folders/assign', {
+      method: 'POST',
+      body: JSON.stringify({ assetKeys, folderId }),
+    });
   },
 
   getAssetFileUrl(projectId: string | null | undefined, asset: Parameters<typeof buildAssetUrl>[1]) {

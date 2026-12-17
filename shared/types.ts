@@ -661,6 +661,23 @@ export interface AssetItem extends AssetRef {
   source: 'generated' | 'uploaded' | 'local';
 }
 
+export interface AssetFolder {
+  id: string;
+  name: string;
+  /** Parent folder ID for nested folders; null/undefined means top-level. */
+  parentId?: string | null;
+  /** Optional project binding for project-scoped organization. */
+  projectId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssetFolderState {
+  folders: AssetFolder[];
+  /** Map from `${projectId}:${relativePath}` to folder ID. */
+  assignments: Record<string, string>;
+}
+
 export type ProviderKind =
   | 'opendesign-account'
   | 'atlascloud'
